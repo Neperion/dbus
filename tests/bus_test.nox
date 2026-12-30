@@ -1,0 +1,682 @@
+// Programs on a message bus of their own: this one plays all of them, over
+// several connections to a `dbus-daemon` that each test starts.
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+using std.testing;
+dbus := import("../dbus.nox");
+message := import("../bus/message.nox");
+connection := import("../bus/connection.nox");
+
+Stream := std.stream.Stream;
+Bus := dbus.Bus;
+unix := std.net.unix;
+
+// What a test may fail with.
+Failure := union { std: Error, dbus: dbus.Error };
+
+BUS := dbus.Object{ "org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"& };
+SECOND := dbus.SECOND;
+
+// A bus of a test's own.
+Daemon := struct { child: std.process.Child, address: [200]u8, len: usize };
+
+static started: u32 = 0;
+
+Daemon.start := proc() -> Result(Failure, Self) {
+    s := Stream.blocking();
+    started += 1;
+    where: [120]u8 = undefined;
+    listen := try f"--address=unix:path=/tmp/nox-dbus-{s.now(.real)}-{started}".write_to(where mut&[..]);
+    child := try std.process.Child.spawn(s, allocator, ["dbus-daemon"&, "--session"&, "--nofork"&, "--nopidfile"&, "--print-address=1"&, listen]&[..], .{ .stdout = .pipe, .stderr = .ignore });
+    out := Self{ .child = child, .address = [0].repeat(200), .len = 0 };
+    // its address is a line, printed once it listens
+    while true {
+        n := try child.stdout?.read(s, out.address mut&[out.len..]);
+        if n == 0 { return .{ .std = .{ .test = .failed } } }
+        out.len += n;
+        if out.address[out.len - 1] == '\n' { break }
+    }
+    out.len -= 1;
+    return out;
+};
+
+Daemon.connect := proc(this: *Self) -> Result(dbus.Error, Bus) {
+    return Bus.connect(allocator, Stream.blocking(), this*.address&[0..this*.len]);
+};
+
+Daemon.end := proc(this: *mut Self) {
+    s := Stream.blocking();
+    _ = std.os.kill(std.os.Child{ .id = this*.child.id }, false);
+    _ = this*.child mut&.wait(s);
+    this*.child mut&.close_pipes(s);
+    // (its address is "unix:path=...,guid=...")
+    text := this*.address&[10..this*.len];
+    _ = std.fs.delete_file(s, text[0..text.index_of_scalar(',')? orelse text.len]);
+};
+
+// ------------------------------------------------------------ calls
+
+test_calls := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    try expect(bus.name.starts_with(":1."&) and bus.hands_files);
+    names := try bus mut&.call(BUS, "ListNames"&, (), .{ });
+    defer names mut&.drop();
+    (all:,) = try names&.read((dbus.Array(*str),));
+    try expect(all mut&.next()?.eq("org.freedesktop.DBus"&) and all mut&.next()?.eq(bus.name) and all mut&.next() == null);
+    try expect(names&.read((*str,)).err == .wrong_type and names&.read(()).err == .wrong_type);
+
+    // what goes wrong says why
+    nobody := dbus.Object{ "org.example.Nobody"&, "/"&, "org.example.A"& };
+    try expect(bus mut&.call(nobody, "Do"&, (), .{ }).err.refused == .nobody);
+    try expect(bus&.refusal().name.eq("org.freedesktop.DBus.Error.ServiceUnknown"&) and bus&.refusal().text.len > 0);
+    try expect(bus mut&.call(BUS, "Nothing"&, (), .{ }).err.refused == .unknown);
+    try expect(bus mut&.call(BUS, "GetNameOwner"&, (5,), .{ }).err.refused == .bad_arguments);
+    fine := try bus mut&.call(BUS, "GetId"&, (), .{ });
+    fine mut&.drop();
+    try expect(bus&.refusal().name.len == 0);
+
+    // what the bus would end the connection for isn't sent
+    try expect(bus mut&.call(.{ "org"&, "/"&, "a.b"& }, "Do"&, (), .{ }).err == .bad_name);
+    try expect(bus mut&.call(.{ "org.a"&, "x"&, "a.b"& }, "Do"&, (), .{ }).err == .bad_path);
+    try expect(bus mut&.call(.{ "org.a"&, "/"&, "b"& }, "Do"&, (), .{ }).err == .bad_name);
+    try expect(bus mut&.call(BUS, "Do it"&, (), .{ }).err == .bad_name);
+    try expect(bus mut&.call(BUS, "Do"&, ("a\0"&,), .{ }).err == .zero_in_text);
+    try expect(bus mut&.emit("/a"&, "a.b"&, ""&, ()).err == .bad_name);
+    try expect(bus mut&.listen(.{ .path = "a"& }).err == .bad_name);
+    try expect(try bus mut&.next(0) == null);
+
+    // properties of the bus itself
+    features := try bus mut&.get(BUS, "Features"&);
+    defer features mut&.drop();
+    _ = try features&.as(dbus.Array(*str));
+    try expect(features&.as(u32).err == .wrong_type);
+    return .ok;
+};
+
+test_waiting := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    slow := try d&.connect();
+    defer slow mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    it := dbus.Object{ slow.name, "/"&, "org.example.Slow"& };
+
+    // an answer that comes too late isn't given to anybody
+    try expect(bus mut&.call(it, "Do"&, (1,), .{ .ns = SECOND / 50 }).err == .timed_out);
+    m := (try slow mut&.next(SECOND))?;
+    try slow mut&.reply(m&, ("late"&,));
+    m mut&.drop();
+    serial := try bus mut&.ask(it, "Do"&, (2,), .{ });
+    m = (try slow mut&.next(SECOND))?;
+    try expect((try m&.read((i32,))).0 == 2 and m.kind == .call and m.member.eq("Do"&) and m.sender.eq(bus.name));
+    try slow mut&.refuse(m&, "org.example.Error.Tired"&, "not now"&);
+    m mut&.drop();
+    a := (try bus mut&.next(SECOND))?;
+    try expect(a&.answers(serial) and a.kind == .refusal and a.error.eq("org.example.Error.Tired"&) and a&.first_text().eq("not now"&));
+    a mut&.drop();
+
+    // nobody waits for this one's answer, so none is sent
+    try bus mut&.tell(it, "Do"&, (3,));
+    m = (try slow mut&.next(SECOND))?;
+    try expect(!m.wants_reply);
+    try slow mut&.reply(m&, ());
+    m mut&.drop();
+    try expect(try bus mut&.next(SECOND / 50) == null);
+    return .ok;
+};
+
+// Two programs in one thread, a fiber each: who waits for an answer lets
+// the other one write it.
+test_fibers := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    loop := std.stream.Evented.new(allocator, .{ });
+    defer loop mut&.drop();
+    s := loop mut&.stream();
+    served := try Bus.connect(allocator, s, d.address&[0..d.len]);
+    defer served mut&.drop();
+    bus := try Bus.connect(allocator, s, d.address&[0..d.len]);
+    defer bus mut&.drop();
+    program := s.async(proc(bus: *mut Bus) -> Result(dbus.Error) {
+        for _ in 0..100 {
+            m := (try bus.next(SECOND))? orelse return .timed_out;
+            defer m mut&.drop();
+            (n:,) = try m&.read((u32,));
+            try bus.reply(m&, (n + 1,));
+        }
+        return .ok;
+    }, (served mut&,));
+    n: u32 = 0;
+    for _ in 0..100 {
+        m := try bus mut&.call(.{ served.name, "/"&, "org.example.Count"& }, "Next"&, (n,), .{ .ns = SECOND });
+        (n,) = try m&.read((u32,));
+        m mut&.drop();
+    }
+    try program mut&.await(s);
+    try expect(n == 100);
+    return .ok;
+};
+
+// ------------------------------------------------------------ signals
+
+NEWS := "org.example.News";
+
+test_signals := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    from := try d&.connect();
+    defer from mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+
+    // only what is listened to comes, in order; also what came during a call
+    l := try bus mut&.listen(.{ .interface = NEWS&, .under = "/a"& });
+    for i: u32 in 0..100 {
+        try from mut&.emit("/a/b"&, NEWS&, "Number"&, (i,));
+        try from mut&.emit("/ab"&, NEWS&, "Number"&, (i,));
+    }
+    done := try from mut&.call(BUS, "GetId"&, (), .{ });
+    done mut&.drop();
+    done = try bus mut&.call(BUS, "GetId"&, (), .{ });
+    done mut&.drop();
+    try expect(bus&.ready());
+    for i: u32 in 0..100 {
+        m := (try bus mut&.next(SECOND))?;
+        try expect(m&.is_signal(NEWS&, "Number"&) and m.path.eq("/a/b"&) and (try m&.read((u32,))).0 == i);
+        m mut&.drop();
+    }
+    try expect(!bus&.ready() and try bus mut&.next(0) == null);
+
+    // by their first value; a text with a ' in it too
+    said := try bus mut&.listen(.{ .member = "Said"&, .arg0 = "it's"& });
+    try from mut&.emit("/x"&, NEWS&, "Said"&, ("its"&,));
+    try from mut&.emit("/x"&, NEWS&, "Said"&, ("it's"&, true));
+    m := (try bus mut&.next(SECOND))?;
+    try expect(m&.first_text().eq("it's"&) and m.signature.eq("sb"&));
+    m mut&.drop();
+
+    // no longer
+    try bus mut&.stop(l);
+    try bus mut&.stop(said);
+    done = try bus mut&.call(BUS, "GetId"&, (), .{ });
+    done mut&.drop();
+    try from mut&.emit("/a/b"&, NEWS&, "Number"&, (u32.from(1),));
+    try from mut&.emit("/x"&, NEWS&, "Said"&, ("it's"&,));
+    try expect(try bus mut&.next(SECOND / 20) == null);
+    return .ok;
+};
+
+test_somebody_elses_name := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    real := try d&.connect();
+    defer real mut&.drop();
+    fake := try d&.connect();
+    defer fake mut&.drop();
+    say := proc(who: *mut Bus, to: *str, what: *str) -> Result(dbus.Error) {
+        // straight to one program, whatever that listens to
+        m := message.Outgoing{ .kind = .signal, .serial = 0, .to = to, .path = "/"&, .interface = NEWS&, .member = "Said"& };
+        return connection.post(who, m mut&, (what,));
+    };
+    heard := proc(bus: *mut Bus, what: *str) -> Result(Failure) {
+        m := (try bus.next(SECOND))?;
+        defer m mut&.drop();
+        try expect(m&.first_text().eq(what));
+        return .ok;
+    };
+    _ = try bus mut&.listen(.{ .from = "org.example.Real"&, .interface = NEWS& });
+    // nobody has the name yet
+    try say(fake mut&, bus.name, "a lie"&);
+    try expect(try real mut&.own("org.example.Real"&, .{ .let_go = true }) == .ours);
+    try say(fake mut&, bus.name, "another lie"&);
+    try say(real mut&, bus.name, "the truth"&);
+    try real mut&.emit("/"&, NEWS&, "Said"&, ("and more"&,));
+    try heard(bus mut&, "the truth"&);
+    try heard(bus mut&, "and more"&);
+    // it has a new owner: that one is heard, and the one before isn't
+    try expect(try fake mut&.own("org.example.Real"&, .{ }) == .taken);
+    try expect(try fake mut&.own("org.example.Real"&, .{ .replace = true }) == .ours);
+    try say(real mut&, bus.name, "the old one"&);
+    try say(fake mut&, bus.name, "the new one"&);
+    try heard(bus mut&, "the new one"&);
+    // who lost the name is told
+    m := (try real mut&.next(SECOND))?;
+    try expect(m.member.eq("NameLost"&) and m&.first_text().eq("org.example.Real"&));
+    m mut&.drop();
+    try expect(try real mut&.own("org.example.Real"&, .{ .queue = true }) == .queued);
+    try fake mut&.disown("org.example.Real"&);
+    try expect(try fake mut&.own("org.example.Real"&, .{ }) == .taken);
+    // a program that listens only now is told the same
+    after := try d&.connect();
+    defer after mut&.drop();
+    _ = try after mut&.listen(.{ .from = "org.example.Real"&, .interface = NEWS& });
+    try say(fake mut&, after.name, "one more lie"&);
+    try say(real mut&, after.name, "the truth"&);
+    return heard(after mut&, "the truth"&);
+};
+
+// ------------------------------------------------------------ large ones, files
+
+test_large := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    to := try d&.connect();
+    defer to mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    bytes := allocator.alloc(u8, 5_000_000).ok;
+    defer allocator.free(bytes);
+    for b: in bytes, i: in 0.. { b* = u8.truncate(i * 7) }
+    // more than fits into a socket: the bus takes it while we write
+    try bus mut&.tell(.{ to.name, "/"&, "org.example.A"& }, "Take"&, (types_slice(bytes), "end"&));
+    try bus mut&.tell(.{ to.name, "/"&, "org.example.A"& }, "Take"&, (types_slice(bytes[0..10]), "end"&));
+    m := (try to mut&.next(10 * SECOND))?;
+    (got:, end:) = try m&.read((*[]u8, *str));
+    try expect(got.eq(bytes) and end.eq("end"&));
+    m mut&.drop();
+    m = (try to mut&.next(SECOND))?;
+    try expect((try m&.read((*[]u8, *str))).0.len == 10);
+    m mut&.drop();
+    // no more memory than what comes needs
+    try expect(to.inbox.len <= 5_100_000 and bus.out.elems.len <= 256 * 1024);
+
+    // longer than this program takes: refused before there is memory for it
+    to.most = 1_000_000;
+    try bus mut&.tell(.{ to.name, "/"&, "org.example.A"& }, "Take"&, (types_slice(bytes), "end"&));
+    try expect(to mut&.next(10 * SECOND).err == .damaged);
+    try expect(to mut&.next(0).err == .closed);
+    return .ok;
+};
+
+types_slice := proc(b: *[]u8) -> *[]u8 { return b };
+
+open_files := proc() -> usize {
+    if builtin.target.os != .linux { return 0 }
+    s := Stream.blocking();
+    dir := std.fs.Dir.open(s, "/proc/self/fd"&).ok;
+    defer dir mut&.close(s);
+    n: usize = 0;
+    while dir mut&.next(s).ok != null { n += 1 }
+    return n;
+};
+
+test_files := proc() -> Result(Failure) {
+    s := Stream.blocking();
+    d := try Daemon.start();
+    defer d mut&.end();
+    to := try d&.connect();
+    defer to mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    before := open_files();
+    for round: in 0..3 {
+        ends := try unix.pair(s);
+        other := try unix.pair(s);
+        fd := proc(c: unix.Connection) -> dbus.Fd { return .{ std.os.Handle.from(c.socket) } };
+        try bus mut&.tell(.{ to.name, "/"&, "org.example.A"& }, "Take"&, ("two"&, fd(ends[0]), dbus.variant(fd(other[0]))));
+        m := (try to mut&.next(SECOND))?;
+        (_:, first:, second:) = try m&.read((*str, dbus.Fd, dbus.Any));
+        try expect((try second.as(dbus.Fd)).handle != first.handle);
+        // one is taken, the other goes with the message
+        mine := unix.Connection{ .socket = usize.from(m mut&.take(first)) };
+        m mut&.drop();
+        ends[0].close(s);
+        other[0].close(s);
+        text: [8]u8 = undefined;
+        try expect(try other[1].read(s, text mut&[..]) == 0);
+        try mine.write_all(s, "hello"&);
+        try expect(try ends[1].read(s, text mut&[..]) == 5 and text&[0..5].eq("hello"&));
+        mine.close(s);
+        ends[1].close(s);
+        other[1].close(s);
+        try expect(open_files() == before);
+        _ = round;
+    }
+    return .ok;
+};
+
+// ------------------------------------------------------------ objects of our own
+
+Counter := dbus.Interface("org.example.Counter", union {
+    Add: dbus.Method(struct { n: u32 }, struct { total: u32 }),
+    Slow: dbus.Method((), (*str,)),
+    Forgets: dbus.Method((), ()),
+    Step: dbus.Change(u32),
+    Secret: dbus.Change(*str),
+}, struct { Count: u32, Step: u32, Title: ?*str }, union { Full: struct { total: u32 } });
+
+Program := struct { count: u32 = 0, step: u32 = 1, later: ?dbus.Later((*str,)) = null, secret: usize = 0 };
+
+// What a program does with everything that has come.
+Program.serve := proc(this: *mut Self, bus: *mut Bus) -> Result(dbus.Error) {
+    while (try bus.next(SECOND / 20))? => m: {
+        defer m mut&.drop();
+        asked := bus.asked(m&);
+        if (try asked mut&.at("/org/example/Counter"&, Counter, .{ .Count = this*.count, .Step = this*.step, .Title = null }))? => wish: {
+            switch wish {
+                .Add => add: do {
+                    if add.args.n > 100 {
+                        try add.refuse("org.example.Error.TooMany"&, "at most 100"&);
+                    } else {
+                        this*.count += add.args.n * this*.step;
+                        try add.reply(.{ .total = this*.count });
+                        try Counter.changed(bus, "/org/example/Counter"&, .{ .Count = this*.count });
+                        if this*.count > 50 { try Counter.emit(bus, "/org/example/Counter"&, .{ .Full = .{ .total = this*.count } }) }
+                    }
+                }
+                .Slow => slow: do { this*.later = slow.later() }
+                .Forgets do { }
+                .Step => step: do {
+                    this*.step = step.value;
+                    try step.done();
+                }
+                .Secret => secret: do {
+                    this*.secret = secret.value.len;
+                    try secret.done();
+                }
+            }
+        }
+        _ = try asked mut&.at("/org/example/other/One"&, Plain, ());
+        try asked mut&.done();
+    }
+    return .ok;
+};
+
+Plain := dbus.Interface("org.example.Plain", (), (), ());
+
+test_objects := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    served := try d&.connect();
+    defer served mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    p := Program{ };
+    it := dbus.Object{ served.name, "/org/example/Counter"&, "org.example.Counter"& };
+    props := dbus.Object{ served.name, it.path, "org.freedesktop.DBus.Properties"& };
+    _ = try bus mut&.listen(.{ .from = served.name });
+
+    // a method, its signal and its property's
+    a := try bus mut&.ask(it, "Add"&, (u32.from(60),), .{ });
+    try p mut&.serve(served mut&);
+    m := try bus mut&.answer(a, null);
+    try expect((try m&.read((u32,))).0 == 60);
+    m mut&.drop();
+    m = (try bus mut&.next(SECOND))?;
+    try expect(m&.is_signal(props.interface, "PropertiesChanged"&));
+    (which:, now:, _:) = try m&.read((*str, dbus.Dict(*str, dbus.Any), dbus.Array(*str)));
+    try expect(which.eq(it.interface) and now&.get("Count"&)?.as(u32).ok == 60);
+    m mut&.drop();
+    m = (try bus mut&.next(SECOND))?;
+    try expect(m&.is_signal(it.interface, "Full"&) and (try m&.read((u32,))).0 == 60);
+    m mut&.drop();
+
+    // what is wrong gets the error for it
+    wrong := proc(bus: *mut Bus, p: *mut Program, served: *mut Bus, serial: u32, error: *str) -> Result(Failure) {
+        try p.serve(served);
+        try expect(bus.answer(serial, null) == .err);
+        if !bus.refusal().name.ends_with(error) { println(f"{bus.refusal().name}: {bus.refusal().text}, not {error}") }
+        return .{ .std = .{ .test = .failed } } if !bus.refusal().name.ends_with(error) else .ok;
+    };
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(it, "Add"&, (u32.from(101),), .{ }), "Error.TooMany"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(it, "Add"&, ("x"&,), .{ }), "Error.InvalidArgs"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(it, "Sub"&, (), .{ }), "Error.UnknownMethod"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(it, "Forgets"&, (), .{ }), "Error.Failed"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(.{ it.name, "/no"&, it.interface }, "Add"&, (u32.from(1),), .{ }), "Error.UnknownObject"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(.{ it.name, it.path, "org.example.No"& }, "Add"&, (u32.from(1),), .{ }), "Error.UnknownInterface"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Set"&, (it.interface, "Count"&, dbus.variant(u32.from(1))), .{ }), "Error.PropertyReadOnly"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Set"&, (it.interface, "Step"&, dbus.variant("x"&)), .{ }), "Error.InvalidArgs"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Set"&, (it.interface, "No"&, dbus.variant("x"&)), .{ }), "Error.UnknownProperty"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Get"&, (it.interface, "Title"&), .{ }), "Error.UnknownProperty"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Get"&, (it.interface,), .{ }), "Error.InvalidArgs"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Give"&, (it.interface,), .{ }), "Error.UnknownMethod"&);
+    try wrong(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "GetAll"&, (""&,), .{ }), "Error.InvalidArgs"&);
+    try expect(p.count == 60);
+
+    // properties
+    ok := proc(bus: *mut Bus, p: *mut Program, served: *mut Bus, serial: u32) -> Result(Failure, dbus.Message) {
+        try p.serve(served);
+        return .{ .ok = try bus.answer(serial, null) };
+    };
+    m = try ok(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Set"&, (it.interface, "Step"&, dbus.variant(u32.from(3))), .{ }));
+    m mut&.drop();
+    m = try ok(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Set"&, (it.interface, "Secret"&, dbus.variant("four"&)), .{ }));
+    m mut&.drop();
+    try expect(p.step == 3 and p.secret == 4);
+    m = try ok(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "Get"&, (it.interface, "Step"&), .{ }));
+    try expect((try m&.read((dbus.Any,))).0.as(u32).ok == 3);
+    m mut&.drop();
+    m = try ok(bus mut&, p mut&, served mut&, try bus mut&.ask(props, "GetAll"&, (it.interface,), .{ }));
+    all := (try m&.read((dbus.Fields(struct { Count: u32 = 0, Step: u32 = 0, Title: ?*str }),))).0.value;
+    try expect(all.Count == 60 and all.Step == 3 and all.Title == null);
+    m mut&.drop();
+
+    // the interface left out, as some programs do
+    m = try ok(bus mut&, p mut&, served mut&, try bus mut&.ask(.{ it.name, it.path, ""& }, "Add"&, (u32.from(1),), .{ }));
+    try expect((try m&.read((u32,))).0 == 63);
+    m mut&.drop();
+
+    // an answer that comes later
+    a = try bus mut&.ask(it, "Slow"&, (), .{ });
+    b := try bus mut&.ask(it, "Add"&, (u32.from(1),), .{ });
+    m = try ok(bus mut&, p mut&, served mut&, b);
+    m mut&.drop();
+    try p.later?&.reply(served mut&, ("done"&,));
+    m = try bus mut&.answer(a, null);
+    try expect(m&.first_text().eq("done"&));
+    m mut&.drop();
+    return .ok;
+};
+
+test_introspection := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    served := try d&.connect();
+    defer served mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    p := Program{ };
+    ask := proc(bus: *mut Bus, p: *mut Program, served: *mut Bus, path: *str) -> Result(Failure, dbus.Message) {
+        serial := try bus.ask(.{ served*.name, path, "org.freedesktop.DBus.Introspectable"& }, "Introspect"&, (), .{ });
+        try p.serve(served);
+        return .{ .ok = try bus.answer(serial, null) };
+    };
+    m := try ask(bus mut&, p mut&, served mut&, "/org/example/Counter"&);
+    xml := m&.first_text();
+    for part: in ["<interface name=\"org.example.Counter\">"&, "<method name=\"Add\">\n      <arg name=\"n\" type=\"u\" direction=\"in\"/>\n      <arg name=\"total\" type=\"u\" direction=\"out\"/>"&, "<arg type=\"s\" direction=\"out\"/>"&, "<property name=\"Count\" type=\"u\" access=\"read\"/>"&, "<property name=\"Step\" type=\"u\" access=\"readwrite\"/>"&, "<property name=\"Secret\" type=\"s\" access=\"write\"/>"&, "<property name=\"Title\" type=\"s\" access=\"read\"/>"&, "<signal name=\"Full\">\n      <arg name=\"total\" type=\"u\"/>"&, "org.freedesktop.DBus.Peer"&]& {
+        try expect(xml.index_of(part*) != null);
+    }
+    try expect(xml.index_of("<node name="&) == null);
+    m mut&.drop();
+    // the way down to the objects, each step once
+    m = try ask(bus mut&, p mut&, served mut&, "/"&);
+    try expect(m&.first_text().ends_with("<node>\n  <node name=\"org\"/>\n</node>\n"&));
+    m mut&.drop();
+    m = try ask(bus mut&, p mut&, served mut&, "/org/example"&);
+    try expect(m&.first_text().ends_with("<node>\n  <node name=\"Counter\"/>\n  <node name=\"other\"/>\n</node>\n"&));
+    m mut&.drop();
+    try expect(ask(bus mut&, p mut&, served mut&, "/org/exam"&) == .err);
+
+    // what every program answers
+    peer := dbus.Object{ served.name, "/anywhere"&, "org.freedesktop.DBus.Peer"& };
+    serial := try bus mut&.ask(peer, "Ping"&, (), .{ });
+    try p mut&.serve(served mut&);
+    m = try bus mut&.answer(serial, null);
+    m mut&.drop();
+    return .ok;
+};
+
+// ------------------------------------------------------------ what goes wrong
+
+test_gone := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    d mut&.end();
+    gone := bus mut&.next(SECOND);
+    if gone.err != .closed { println(f"{gone.err.describe()}") }
+    try expect(gone.err == .closed);
+    try expect(bus mut&.call(BUS, "GetId"&, (), .{ }).err == .closed and bus mut&.next(0).err == .closed);
+    try expect(d&.connect().err == .no_bus);
+    try expect(Bus.connect(allocator, Stream.blocking(), "tcp:host=localhost,port=1"&).err == .no_bus);
+    return .ok;
+};
+
+test_no_memory := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    whole := proc(d: *Daemon, a: Allocator) -> Result(Failure) {
+        bus := try Bus.connect(a, Stream.blocking(), d*.address&[0..d*.len]);
+        defer bus mut&.drop();
+        names := try bus mut&.call(BUS, "ListNames"&, (), .{ });
+        names mut&.drop();
+        l := try bus mut&.listen(.{ .from = "org.example.A"&, .interface = NEWS& });
+        _ = try bus mut&.own("org.example.A"&, .{ });
+        try bus mut&.emit("/"&, NEWS&, "Said"&, ("something"&,));
+        m := (try bus mut&.next(SECOND))?;
+        try expect(m&.first_text().eq("something"&));
+        m mut&.drop();
+        try bus mut&.stop(l);
+        return .ok;
+    };
+    for after: in 0..200 {
+        failing := std.heap.FailingAllocator.new(allocator, after);
+        if whole(d&, failing mut&.allocator()) == .ok {
+            try expect(after > 10);
+            return .ok;
+        }
+    }
+    return .{ .std = .{ .test = .failed } };
+};
+
+// ------------------------------------------------------------ messages as they come, without a bus
+
+// What `bytes`, sent by whoever is on the other side, are read as.
+Raw := struct { bus: Bus, other: unix.Connection };
+
+Raw.start := proc() -> Result(Failure, Self) {
+    s := Stream.blocking();
+    ends := try unix.pair(s);
+    return Self{ .bus = try connection.over(allocator, s, ends[0]), .other = ends[1] };
+};
+
+Raw.drop := proc(this: *mut Self) {
+    this*.bus mut&.drop();
+    this*.other.close(Stream.blocking());
+};
+
+// Several calls at once: their answers are found in whatever order they are
+// wanted, and what else came stays for `next`.
+test_answers := proc() -> Result(Failure) {
+    d := try Daemon.start();
+    defer d mut&.end();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    _ = try bus mut&.listen(.{ .interface = NEWS& });
+    first := try bus mut&.ask(BUS, "GetId"&, (), .{ });
+    wrong_one := try bus mut&.ask(BUS, "Nothing"&, (), .{ });
+    try bus mut&.emit("/"&, NEWS&, "Said"&, ("something"&,));
+    last := try bus mut&.ask(BUS, "NameHasOwner"&, (bus.name,), .{ });
+    m := try bus mut&.answer(last, SECOND);
+    try expect((try m&.read((bool,))).0);
+    m mut&.drop();
+    try expect(bus mut&.answer(wrong_one, SECOND).err == .{ .refused = .unknown });
+    try expect(bus&.refusal().name.ends_with("UnknownMethod"&));
+    m = try bus mut&.answer(first, SECOND);
+    try expect((try m&.read((*str,))).0.len == 32);
+    m mut&.drop();
+    m = (try bus mut&.next(SECOND))?;
+    try expect(m&.first_text().eq("something"&));
+    m mut&.drop();
+    try expect(try bus mut&.next(0) == null and !bus&.ready());
+    return .ok;
+};
+
+// When memory runs out over a message that has a file with it, the file is
+// closed, and the next message still gets its own.
+test_files_without_memory := proc() -> Result(Failure) {
+    s := Stream.blocking();
+    nothing := try std.fs.File.open(s, "/dev/null"&, .{ });
+    defer nothing.close(s);
+    zeros := try std.fs.File.open(s, "/dev/zero"&, .{ });
+    defer zeros.close(s);
+    free_place: ?usize = null;
+    for memory: usize in 1..8 {
+        ends := try unix.pair(s);
+        other := try connection.over(allocator, s, ends[1]);
+        defer other mut&.drop();
+        other.hands_files = true;
+        failing := std.heap.FailingAllocator.new(allocator, memory);
+        bus := try connection.over(failing mut&.allocator(), s, ends[0]);
+        defer bus mut&.drop();
+        for f: in [nothing, zeros], serial: u32 in 1.. {
+            m := message.Outgoing{ .kind = .call, .serial = 0, .path = "/"&, .member = "Take"& };
+            try connection.post(other mut&, m mut&, (dbus.Fd{ .handle = f.handle },));
+            try expect(m.serial == serial);
+        }
+        last := false;
+        while !last {
+            came := bus mut&.next(SECOND);
+            if came == .err {
+                try expect(came.err == .out_of_memory);
+                failing.fail_after = usize.max;
+                continue;
+            }
+            m := came.ok?;
+            defer m mut&.drop();
+            (file:,) = try m&.read((dbus.Fd,));
+            byte: [1]u8 = undefined;
+            last = m.serial == 2;
+            try expect(try std.fs.File{ .handle = file.handle }.read(s, byte mut&[..]) == (1 if last else 0));
+        }
+        if free_place? => place: { try expect(place == ends[0].socket) } else { free_place = ends[0].socket }
+    }
+    return .ok;
+};
+
+test_damaged_messages := proc() -> Result(Failure) {
+    s := Stream.blocking();
+    r := try Raw.start();
+    defer r mut&.drop();
+    // a call whose values aren't what its signature says: the caller hears
+    // of it, and the connection goes on
+    call: *[]u8 = "l\x01\0\x01\x04\0\0\0\x07\0\0\0\x27\0\0\0\x01\x01o\0\x01\0\0\0/\0\0\0\0\0\0\0\x03\x01s\0\x02\0\0\0Do\0\0\0\0\0\0\x08\x01g\0\x01s\0\0\x09\0\0\0"&;
+    try r.other.write_all(s, call);
+    // a kind of message nobody knows, and then a good one from a computer
+    // that writes the big end first
+    big: *[]u8 = "B\x07\0\x01\0\0\0\0\0\0\0\x01\0\0\0\0B\x01\0\x01\0\0\0\x04\0\0\0\x09\0\0\0\x27\x01\x01o\0\0\0\0\x01/\0\0\0\0\0\0\0\x03\x01s\0\0\0\0\x02Do\0\0\0\0\0\0\x08\x01g\0\x01u\0\0\0\0\x01\x02"&;
+    try r.other.write_all(s, big);
+    m := (try r.bus mut&.next(SECOND))?;
+    try expect(m.serial == 9 and m.member.eq("Do"&) and (try m&.read((u32,))).0 == 258);
+    m mut&.drop();
+    said: [400]u8 = undefined;
+    n := try r.other.read(s, said mut&[..]);
+    try expect(said&[0..n].index_of("InconsistentMessage"&) != null);
+    // something that isn't D-Bus at all: there is no way on from here
+    try r.other.write_all(s, "GET / HTTP/1.1\r\n\r\n"&);
+    try expect(r.bus mut&.next(SECOND).err == .damaged and r.bus mut&.next(SECOND).err == .closed);
+    return .ok;
+};
+
+test_in_pieces := proc() -> Result(Failure) {
+    // a message comes as it comes: every byte on its own here
+    s := Stream.blocking();
+    r := try Raw.start();
+    defer r mut&.drop();
+    call: *[]u8 = "l\x01\0\x01\x04\0\0\0\x07\0\0\0\x27\0\0\0\x01\x01o\0\x01\0\0\0/\0\0\0\0\0\0\0\x03\x01s\0\x02\0\0\0Do\0\0\0\0\0\0\x08\x01g\0\x01u\0\0\x09\0\0\0"&;
+    for i: in 0..call.len {
+        try expect(try r.bus mut&.next(0) == null and !r.bus&.ready());
+        try r.other.write_all(s, call[i..i + 1]);
+    }
+    m := (try r.bus mut&.next(0))?;
+    try expect((try m&.read((u32,))).0 == 9);
+    m mut&.drop();
+    return .ok;
+};

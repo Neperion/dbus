@@ -1,0 +1,98 @@
+// Where a bus is: "unix:path=/run/user/1000/bus", with `;` between places
+// to try one after the other, as DBUS_SESSION_BUS_ADDRESS has it.
+std := import("std.nox");
+using std.prelude;
+
+export { session, system, socket_path, Places }
+
+getenv := std.os.getenv;
+
+SYSTEM := "unix:path=/run/dbus/system_bus_socket;unix:path=/var/run/dbus/system_bus_socket";
+
+// The address of the user's bus; the caller frees it. Null when nothing
+// says where it is.
+session := proc(a: Allocator) -> Result(std.mem.AllocError, ?*mut []u8) {
+    if getenv("DBUS_SESSION_BUS_ADDRESS"&)? => address: {
+        if address.len > 0 { return try a.dupe(address) }
+    }
+    if getenv("XDG_RUNTIME_DIR"&)? => dir: {
+        return (try f"unix:path={dir#s}/bus".allocate(a)).bytes_unchecked();
+    }
+    return null;
+};
+
+// The address of the system's bus; the caller frees it.
+system := proc(a: Allocator) -> Result(std.mem.AllocError, *mut []u8) {
+    if getenv("DBUS_SYSTEM_BUS_ADDRESS"&)? => address: {
+        if address.len > 0 { return a.dupe(address) }
+    }
+    return (try a.dupe_str(SYSTEM&)).bytes_unchecked();
+};
+
+// The places of an address, one after the other.
+Places := struct { rest: *[]u8 };
+
+Places.next := proc(this: *mut Self) -> ?*[]u8 {
+    if this*.rest.len == 0 { return null }
+    end := this*.rest.index_of_scalar(';')? orelse this*.rest.len;
+    place := this*.rest[0..end];
+    this*.rest = this*.rest[std.math.min(end + 1, this*.rest.len)..];
+    return place;
+};
+
+// The path of the socket at `place`, in `into` (an abstract name starts with
+// a 0); null for a place that can't be used here.
+socket_path := proc(place: *[]u8, into: *mut [128]u8) -> ?*[]u8 {
+    if !place.starts_with("unix:"&) { return null }
+    if value(place[5..], "path"&)? => path: { return unescaped(path, into, 0) }
+    if value(place[5..], "abstract"&)? => name: {
+        into[0]* = 0;
+        return unescaped(name, into, 1);
+    }
+    if value(place[5..], "runtime"&)? => yes: {
+        if !yes.eq("yes"&) { return null }
+        dir := getenv("XDG_RUNTIME_DIR"&)? orelse return null;
+        path := f"{dir#s}/bus".write_to(into[..]).ok orelse return null;
+        return path;
+    }
+    return null;
+};
+
+// The value of `key` in "key=value,key=value".
+value := proc(pairs: *[]u8, key: *[]u8) -> ?*[]u8 {
+    rest := pairs;
+    while rest.len > 0 {
+        end := rest.index_of_scalar(',')? orelse rest.len;
+        pair := rest[0..end];
+        rest = rest[std.math.min(end + 1, rest.len)..];
+        if pair.len > key.len and pair.starts_with(key) and pair[key.len]* == '=' { return pair[key.len + 1..] }
+    }
+    return null;
+};
+
+// `text` with its `%2f`s as the bytes they stand for, after the first
+// `from` bytes of `into`; null when it isn't written right or too long.
+unescaped := proc(text: *[]u8, into: *mut [128]u8, from: usize) -> ?*[]u8 {
+    n := from;
+    at: usize = 0;
+    while at < text.len {
+        if n == into*.len { return null }
+        if text[at]* == '%' {
+            if at + 3 > text.len { return null }
+            into[n]* = (hex(text[at + 1]*)? orelse return null) * 16 + (hex(text[at + 2]*)? orelse return null);
+            at += 3;
+        } else {
+            into[n]* = text[at]*;
+            at += 1;
+        }
+        n += 1;
+    }
+    return into[0..n] if n > from else null;
+};
+
+hex := proc(c: u8) -> ?u8 {
+    if c >= '0' and c <= '9' { return c - '0' }
+    if c >= 'a' and c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' and c <= 'F' { return c - 'A' + 10 }
+    return null;
+};

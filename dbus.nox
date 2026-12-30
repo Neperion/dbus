@@ -1,0 +1,43 @@
+// D-Bus: programs of a Linux desktop calling each other.
+connection := import("bus/connection.nox");
+message := import("bus/message.nox");
+types := import("bus/types.nox");
+decode := import("bus/decode.nox");
+rules := import("bus/rules.nox");
+errors := import("bus/error.nox");
+serve := import("bus/serve.nox");
+
+export { Bus, Object, Error, Reason, CallOptions, OwnOptions, Ownership, Listening, Property, Refusal, SECOND, Rule, Message, Kind, Path, Signature, Fd, Any, Array, Dict, Entry, Fields, fields, Variant, variant, Each, each, Interface, Method, Change, Later, Asked }
+
+Bus := connection.Bus;
+Object := connection.Object;
+Error := errors.Error;
+Reason := errors.Reason;
+CallOptions := connection.CallOptions;
+OwnOptions := connection.OwnOptions;
+Ownership := connection.Ownership;
+Listening := connection.Listening;
+Property := connection.Property;
+Refusal := connection.Refusal;
+SECOND := connection.SECOND;
+Rule := rules.Rule;
+Message := message.Message;
+Kind := message.Kind;
+Path := types.Path;
+Signature := types.Signature;
+Fd := types.Fd;
+Entry := types.Entry;
+Fields := types.Fields;
+fields := types.fields;
+Variant := types.Variant;
+variant := types.variant;
+Each := types.Each;
+each := types.each;
+Any := decode.Any;
+Array := decode.Array;
+Dict := decode.Dict;
+Interface := serve.Interface;
+Method := serve.Method;
+Change := serve.Change;
+Later := serve.Later;
+Asked := serve.Asked;

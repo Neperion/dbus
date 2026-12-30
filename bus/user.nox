@@ -1,0 +1,5 @@
+// The C library's, for systems other than Linux. In a file of its own: a
+// program that has a C procedure declared is linked with the C library.
+export { geteuid }
+
+extern geteuid: proc() -> u32;

@@ -1,0 +1,60 @@
+// Prints what the desktop's music and video players play, and goes on as
+// songs change and players come and go (all that speak MPRIS: Spotify, VLC,
+// Firefox, ...):
+//
+//   nox run examples/playing.nox
+std := import("std.nox");
+using std.prelude;
+dbus := import("../dbus.nox");
+
+BUS := dbus.Object{ "org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"& };
+PLAYER := "org.mpris.MediaPlayer2.Player";
+PATH := "/org/mpris/MediaPlayer2";
+
+// What a player says of a song. Fields it leaves out, or fills with
+// something else than the standard says, stay as they are here.
+Song := struct {
+    @"xesam:title": *str = "something"&,
+    @"xesam:album": *str = ""&,
+    @"mpris:length": ?i64 = null,       // in microseconds
+};
+
+// The player's properties we want: there are many more.
+Playing := struct {
+    PlaybackStatus: ?*str = null,
+    Metadata: ?dbus.Fields(Song) = null,
+};
+
+main := proc() -> Result(dbus.Error) {
+    bus := try dbus.Bus.session(std.heap.allocator, std.Stream.blocking());
+    defer bus mut&.drop();
+    _ = try bus mut&.listen(.{ .path = PATH&, .interface = "org.freedesktop.DBus.Properties"&, .arg0 = PLAYER& });
+
+    names := try bus mut&.call(BUS, "ListNames"&, (), .{ });
+    defer names mut&.drop();
+    (list:,) = try names&.read((dbus.Array(*str),));
+    while list mut&.next()? => name: {
+        if !name.starts_with("org.mpris.MediaPlayer2."&) { continue }
+        now := bus mut&.call(.{ name, PATH&, "org.freedesktop.DBus.Properties"& }, "GetAll"&, (PLAYER&,), .{ .ns = dbus.SECOND });
+        if now == .err { continue }     // (it is ending, or hangs)
+        m := now.ok;
+        defer m mut&.drop();
+        if m&.read((dbus.Fields(Playing),)).ok => all: { show(all.0.value) }
+    }
+    while (try bus mut&.next(null))? => m: {
+        defer m mut&.drop();
+        if m&.read((*str, dbus.Fields(Playing), dbus.Array(*str))).ok => all: { show(all.1.value) }
+    }
+    return .ok;
+};
+
+show := proc(p: Playing) {
+    if p.PlaybackStatus? => status: { println(f"{status}") }
+    if p.Metadata? => song: {
+        s := song.value;
+        print(f"  {s.@"xesam:title"}");
+        if s.@"xesam:album".len > 0 { print(f", from {s.@"xesam:album"}") }
+        if s.@"mpris:length"? => us: { print(f" ({us / 60_000_000} min {us / 1_000_000 % 60} s)") }
+        println("");
+    }
+};

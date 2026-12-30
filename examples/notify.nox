@@ -1,0 +1,59 @@
+// Shows a notification of the desktop, with a button, and waits until the
+// person has pressed it or closed the notification:
+//
+//   nox run examples/notify.nox
+std := import("std.nox");
+using std.prelude;
+dbus := import("../dbus.nox");
+
+NOTIFICATIONS := dbus.Object{ "org.freedesktop.Notifications"&, "/org/freedesktop/Notifications"&, "org.freedesktop.Notifications"& };
+
+// Notify's values: seven, whose names say more than their places.
+Notification := struct {
+    program: *str,
+    replaces: u32 = 0,                  // a notification of ours that this one takes the place of
+    icon: *str = "dialog-information"&,
+    title: *str,
+    text: *str = ""&,
+    buttons: *[]*str = std.mem.empty(*str),     // a key and a label for each
+    hints: dbus.Fields(Hints),
+    milliseconds: i32 = -1,             // until it goes by itself (-1: as the desktop does)
+};
+
+Hints := struct { urgency: ?u8 = null, @"desktop-entry": ?*str = null, transient: ?bool = null };
+
+main := proc() -> Result(dbus.Error) {
+    bus := try dbus.Bus.session(std.heap.allocator, std.Stream.blocking());
+    defer bus mut&.drop();
+    // before the notification is there, so that no answer is missed
+    _ = try bus mut&.listen(.{ .from = NOTIFICATIONS.name, .interface = NOTIFICATIONS.interface });
+
+    buttons := ["tea"&, "I drink tea"&];
+    answer := bus mut&.call(NOTIFICATIONS, "Notify"&, Notification{
+        .program = "notify"&,
+        .title = "The kettle has boiled"&,
+        .text = "It said so itself."&,
+        .buttons = buttons&,
+        .hints = dbus.fields(Hints{ .urgency = 1 }),
+    }, .{ });
+    if answer.err => e: {
+        println(f"no notification: {e.describe()} {bus&.refusal().text}");
+        return e;
+    }
+    m := answer.ok;
+    defer m mut&.drop();
+    (id:,) = try m&.read((u32,));
+
+    while (try bus mut&.next(null))? => s: {
+        defer s mut&.drop();
+        if s&.is_signal(NOTIFICATIONS.interface, "ActionInvoked"&) {
+            (which:, button:) = try s&.read((u32, *str));
+            if which == id { println(f"pressed: {button}") }
+        }
+        if s&.is_signal(NOTIFICATIONS.interface, "NotificationClosed"&) {
+            (which:, _:) = try s&.read((u32, u32));
+            if which == id { return .ok }
+        }
+    }
+    return .ok;
+};

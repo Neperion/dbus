@@ -1,0 +1,82 @@
+// The counter of examples/, called by the usual programs: systemd's
+// `busctl`, GNOME's `gdbus` and libdbus's `dbus-send`. A bus is needed, and
+// those of the three that aren't there are left out:
+//
+//   dbus-run-session -- nox run tests/others.nox
+std := import("std.nox");
+using std.prelude;
+
+NAME := "org.example.Counter";
+PATH := "/org/example/Counter";
+
+Case := struct {
+    words: *str,                // the command, NAME and PATH for the counter's
+    says: *str,                 // what it prints, or a part of that
+};
+
+CASES := [
+    Case{ "busctl --user tree NAME"&, "/org/example/Counter"& },
+    .{ "busctl --user call NAME PATH NAME Add u 5"&, "u 5"& },
+    .{ "busctl --user set-property NAME PATH NAME Step u 2"&, ""& },
+    .{ "busctl --user call NAME PATH NAME Add u 5"&, "u 15"& },
+    .{ "busctl --user call NAME PATH NAME Add u 90"&, "it only counts to 100"& },
+    .{ "busctl --user call NAME PATH NAME Add s five"&, "Add takes (u), not (s)"& },
+    .{ "busctl --user call NAME PATH NAME Remove u 5"&, "has no method Remove"& },
+    .{ "busctl --user call NAME /org/example NAME Add u 5"&, "there is no object at /org/example"& },
+    .{ "busctl --user get-property NAME PATH NAME Count Step"&, "u 15\nu 2"& },
+    .{ "busctl --user set-property NAME PATH NAME Count u 2"&, "Count can't be changed"& },
+    .{ "busctl --user introspect NAME PATH NAME"&, ".Add                method    u         u"& },
+    .{ "busctl --user introspect NAME PATH NAME"&, ".Full               signal    u"& },
+    .{ "gdbus call --session -d NAME -o PATH -m NAME.Reset"&, "()"& },
+    .{ "gdbus call --session -d NAME -o PATH -m NAME.Add 3"&, "(uint32 6,)"& },
+    .{ "gdbus call --session -d NAME -o PATH -m org.freedesktop.DBus.Properties.GetAll NAME"&, "({'Count': <uint32 6>, 'Step': <uint32 2>},)"& },
+    .{ "gdbus introspect --session -d NAME -o PATH"&, "Add(in  u times,\n          out u total);"& },
+    .{ "gdbus introspect --session -d NAME -o PATH"&, "readwrite u Step = 2;"& },
+    .{ "dbus-send --session --print-reply --dest=NAME PATH NAME.Add uint32:1"&, "uint32 8"& },
+    .{ "dbus-send --session --print-reply --dest=NAME PATH org.freedesktop.DBus.Peer.Ping"&, "method return"& },
+];
+
+// `word` with `new` where it says `old`.
+put := proc(a: Allocator, word: *str, old: *str, new: *str) -> Result(std.Error, *str) {
+    at := word.index_of(old)? orelse return word;
+    return try f"{word.part(0, at)}{new}{word.part(at + old.len, word.len)}".allocate(a);
+};
+
+main := proc() -> Result(std.Error) {
+    a := std.heap.allocator;
+    s := std.Stream.blocking();
+    nox: *[]u8 = "nox"&;
+    args := std.process.args();
+    if args.len > 1 { nox = args[1]* }
+    dir := try std.fs.TempDir.create(s, a, "dbus-others-"&);
+    defer dir mut&.drop(s, a);
+    program := try dir&.join(a, "counter"&);
+    built := try std.process.run(s, a, [nox, "build"&, "examples/counter.nox"&, "-o"&, program]&, .{ });
+    if built.term != .{ .exited = 0 } { std.panic("examples/counter.nox doesn't build") }
+    counter := try std.process.Child.spawn(s, a, [program]&, .{ .stdout = .ignore });
+    defer {
+        _ = std.os.kill(std.os.Child{ .id = counter.id }, false);
+        _ = counter mut&.wait(s);
+    }
+    try s.sleep(300_000_000);                       // (until it has its name)
+
+    failed: u32 = 0;
+    ran: u32 = 0;
+    for c: in CASES& {
+        words: List(*[]u8) = .{ };
+        with each := c*.words.tokenize(" "&) while each mut&.next()? => word: {
+            named := try put(a, word, "NAME"&, NAME&);
+            try words mut&.append(a, try put(a, named, "PATH"&, PATH&));
+        }
+        r := std.process.run(s, a, words.elems, .{ }).ok orelse continue;
+        ran += 1;
+        said := try f"{r.stdout#s}{r.stderr#s}".allocate(a);
+        if said.index_of(c*.says) == null {
+            println(f"{c*.words}\n  should have said: {c*.says}\n  and said: {said}");
+            failed += 1;
+        }
+    }
+    println(f"{ran} calls of {CASES.len}, {failed} wrong");
+    if failed > 0 { std.os.exit(1) }
+    return .ok;
+};

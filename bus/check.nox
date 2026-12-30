@@ -1,0 +1,249 @@
+// Looks at a message that came, once and all of it, before anything reads
+// it: every length stays inside, every text is UTF-8 without a 0, every
+// signature is one, nothing is nested deeper than D-Bus allows. What reads
+// it later can't fail, and doesn't look again. A message from a program
+// that writes numbers with the big end first is turned around on the way.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+decode := import("decode.nox");
+
+export {
+    Damage,
+    Signed,
+    check,
+    check_header,
+    whole_length,
+    HEADER,
+}
+
+// What is wrong with a message; nobody but this library sees which.
+Damage := union { bad: };
+
+// The types of a signature: `ends[i]` is where the type that starts at
+// letter `i` ends, so that a type is stepped over without reading it again.
+Signed := struct {
+    text: *[]u8,
+    ends: [256]u8 = undefined,
+};
+
+// D-Bus's limits.
+MOST_ARRAYS: u32 = 32;
+MOST_STRUCTS: u32 = 32;
+DEEPEST: u32 = 64;                          // arrays, structs and variants together
+LONGEST_ARRAY: usize = 0x400_0000;          // 64 MiB
+
+// Reads `text` as a signature; false when it isn't one.
+Signed.read := proc(this: *mut Self) -> bool {
+    if this*.text.len > 255 { return false }
+    at: usize = 0;
+    while at < this*.text.len {
+        at = this.one(at, 0, 0, false)? orelse return false;
+    }
+    return true;
+};
+
+// Whether it has just one type, as a variant's must.
+Signed.single := proc(this: *Self) -> bool {
+    return this*.text.len > 0 and usize.from(this*.ends[0]) == this*.text.len;
+};
+
+// The type that starts at letter `at`: where it ends, null when it is none.
+Signed.one := proc(this: *mut Self, at: usize, arrays: u32, structs: u32, in_array: bool) -> ?usize {
+    if at >= this*.text.len { return null }
+    end := at + 1;
+    switch this*.text[at]* {
+        'y', 'b', 'n', 'q', 'i', 'u', 'x', 't', 'd', 'h', 's', 'o', 'g', 'v' do { }
+        'a' do {
+            if arrays == MOST_ARRAYS { return null }
+            end = this.one(at + 1, arrays + 1, structs, true)? orelse return null;
+        }
+        '(' do {
+            if structs == MOST_STRUCTS { return null }
+            while true {
+                if end >= this*.text.len { return null }
+                if this*.text[end]* == ')' { break }
+                end = this.one(end, arrays, structs + 1, false)? orelse return null;
+            }
+            if end == at + 1 { return null }                // "()"
+            end += 1;
+        }
+        '{' do {
+            // a key, which is a number or a text, and its value
+            if !in_array or structs == MOST_STRUCTS or end >= this*.text.len { return null }
+            if "ybnqiuxtdhsog"&.index_of_scalar(this*.text[end]*) == null { return null }
+            this*.ends[end] = u8.truncate(end + 1);
+            end = this.one(end + 1, arrays, structs + 1, false)? orelse return null;
+            if end >= this*.text.len or this*.text[end]* != '}' { return null }
+            end += 1;
+        }
+        else { return null }
+    }
+    this*.ends[at] = u8.truncate(end);
+    return end;
+};
+
+// How many bytes a value of this type always has; 0 when that differs, or
+// when each has to be looked at.
+fixed_size := proc(letter: u8) -> usize {
+    switch letter {
+        'y' do { return 1 }
+        'n', 'q' do { return 2 }
+        'i', 'u' do { return 4 }
+        'x', 't', 'd' do { return 8 }
+        else { return 0 }
+    }
+};
+
+Checker := struct {
+    bytes: *mut []u8,                       // from where the message's values are aligned
+    at: usize,
+    swap: bool,                             // the numbers have their big end first
+    files: u32,                             // how many open files came along
+};
+
+// Checks the values of `body`, which its signature says the types of.
+check := proc(body: *mut []u8, signature: *[]u8, files: u32, swap: bool) -> Result(Damage) {
+    signed := Signed{ .text = signature };
+    if !signed mut&.read() { return .bad }
+    c := Checker{ .bytes = body, .at = 0, .swap = swap, .files = files };
+    at: usize = 0;
+    while at < signature.len {
+        try c mut&.value(signed&, at, 0);
+        at = usize.from(signed.ends[at]);
+    }
+    return .ok if c.at == body.len else .bad;
+};
+
+HEADER: usize = 16;                         // up to its fields
+
+// Checks a message's header: `bytes` is the message, `end` where its fields
+// end.
+check_header := proc(bytes: *mut []u8, end: usize) -> Result(Damage) {
+    c := Checker{ .bytes = bytes[0..end], .at = 0, .swap = bytes[0]* == 'B', .files = 0 };
+    signed := Signed{ .text = "yyyyuua(yv)"& };
+    if !signed mut&.read() { return .bad }
+    at: usize = 0;
+    while at < signed.text.len {
+        try c mut&.value(signed&, at, 0);
+        at = usize.from(signed.ends[at]);
+    }
+    return .ok if c.at == end else .bad;
+};
+
+// How long the message is that starts with `bytes`; 0 while they are too
+// few to say. More than `most` is refused before there is memory for it.
+whole_length := proc(bytes: *[]u8, most: usize) -> Result(Damage, usize) {
+    if bytes.len < HEADER { return 0 }
+    big := bytes[0]* == 'B';
+    if !big and bytes[0]* != 'l' or bytes[3]* != 1 { return .bad }
+    body := usize.from(number(bytes[4..8], big));
+    fields := usize.from(number(bytes[12..16], big));
+    if body > most or fields > LONGEST_ARRAY { return .bad }
+    whole := HEADER + (fields + 7) / 8 * 8 + body;
+    return .bad if whole > most else whole;
+};
+
+number := proc(bytes: *[]u8, big: bool) -> u32 {
+    return u32.read(bytes, .big) if big else u32.read(bytes, .little);
+};
+
+// `n` bytes at the next multiple of `n`, turned around if need be.
+Checker.fixed := proc(this: *mut Self, n: usize) -> Result(Damage, *mut []u8) {
+    try this.align(n);
+    if this*.bytes.len - this*.at < n { return .bad }
+    part := this*.bytes[this*.at..this*.at + n];
+    if this*.swap { turn(part) }
+    this*.at += n;
+    return part;
+};
+
+turn := proc(part: *mut []u8) {
+    for i: in 0..part.len / 2 {
+        other := part[part.len - 1 - i]*;
+        part[part.len - 1 - i]* = part[i]*;
+        part[i]* = other;
+    }
+};
+
+Checker.align := proc(this: *mut Self, n: usize) -> Result(Damage) {
+    to := (this*.at + n - 1) / n * n;
+    if to > this*.bytes.len { return .bad }
+    this*.at = to;
+    return .ok;
+};
+
+Checker.u32 := proc(this: *mut Self) -> Result(Damage, u32) {
+    return u32.read(try this.fixed(4), .little);
+};
+
+// A text of `len` bytes and the 0 after it.
+Checker.text := proc(this: *mut Self, len: usize) -> Result(Damage, *str) {
+    if this*.bytes.len - this*.at < len + 1 { return .bad }
+    text := this*.bytes[this*.at..this*.at + len];
+    if this*.bytes[this*.at + len]* != 0 or text.index_of_scalar(0) != null or !std.unicode.utf8_validate(text) { return .bad }
+    this*.at += len + 1;
+    return (*str).from_unchecked(text);
+};
+
+// One value, of the type at letter `at` of the signature.
+Checker.value := proc(this: *mut Self, signed: *Signed, at: usize, depth: u32) -> Result(Damage) {
+    if depth > DEEPEST { return .bad }
+    letter := signed*.text[at]*;
+    switch letter {
+        'y' do { _ = try this.fixed(1) }
+        'n', 'q' do { _ = try this.fixed(2) }
+        'i', 'u' do { _ = try this.fixed(4) }
+        'x', 't', 'd' do { _ = try this.fixed(8) }
+        'b' do {
+            if try this.u32() > 1 { return .bad }
+        }
+        'h' do {
+            if try this.u32() >= this*.files { return .bad }
+        }
+        's' do { _ = try this.text(usize.from(try this.u32())) }
+        'o' do {
+            if !types.path_ok(try this.text(usize.from(try this.u32()))) { return .bad }
+        }
+        'g' do {
+            inner := Signed{ .text = try this.text(usize.from((try this.fixed(1))[0]*)) };
+            if !inner mut&.read() { return .bad }
+        }
+        'v' do {
+            inner := Signed{ .text = try this.text(usize.from((try this.fixed(1))[0]*)) };
+            if !inner mut&.read() or !inner&.single() { return .bad }
+            try this.value(inner&, 0, depth + 1);
+        }
+        'a' do {
+            len := usize.from(try this.u32());
+            item := signed*.text[at + 1]*;
+            try this.align(decode.alignment(item));
+            if len > LONGEST_ARRAY or this*.bytes.len - this*.at < len { return .bad }
+            end := this*.at + len;
+            size := fixed_size(item);
+            if size > 0 {
+                if len % size != 0 { return .bad }
+                if this*.swap and size > 1 {
+                    with k := this*.at while k < end {
+                        turn(this*.bytes[k..k + size]);
+                        k += size;
+                    }
+                }
+                this*.at = end;
+            } else {
+                while this*.at < end { try this.value(signed, at + 1, depth + 1) }
+                if this*.at != end { return .bad }
+            }
+        }
+        '(', '{' do {
+            try this.align(8);
+            inner := at + 1;
+            while inner + 1 < usize.from(signed*.ends[at]) {
+                try this.value(signed, inner, depth + 1);
+                inner = usize.from(signed*.ends[inner]);
+            }
+        }
+        else { return .bad }
+    }
+    return .ok;
+};

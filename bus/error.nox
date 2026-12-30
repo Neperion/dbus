@@ -1,0 +1,70 @@
+// What can go wrong, for all of the library.
+std := import("std.nox");
+
+export { Error, Reason, SocketError }
+
+os := std.os;
+
+// Why something with the bus didn't work.
+Error := union {
+    out_of_memory:,
+    socket: SocketError,        // the system's, for the connection to the bus
+    no_bus:,                    // no bus is running here, or nothing says where
+    no_entry:,                  // the bus didn't let this program in
+    closed:,                    // the bus ended the connection
+    timed_out:,                 // no answer came in time
+    refused: Reason,            // the answer is an error: `bus.refusal()` has its name and text
+    wrong_type:,                // the values have other types than those asked for
+    damaged:,                   // the answer isn't a message D-Bus knows
+    bad_name:,                  // a name of a program, an interface, a method or a signal that can't be one
+    bad_path:,                  // an object's path that can't be one
+    zero_in_text:,              // a text with a 0 in it, which D-Bus has none of
+    too_long:,                  // more than D-Bus lets a message or an array have
+    no_files:,                  // this bus doesn't hand over open files
+};
+
+// What the system said. (A type of its own, so that `try` knows which of a
+// program's errors is the bus's.)
+SocketError := struct { why: os.Error };
+
+// The usual reasons why a call is refused.
+Reason := union {
+    nobody:,                    // no program has that name, or it couldn't be started
+    unknown:,                   // it has no such object, interface, method or property
+    denied:,                    // it isn't allowed
+    bad_arguments:,             // the method takes others
+    timed_out:,                 // it took too long, says the bus or who was called
+    other:,
+};
+
+// What the error means, in a few words: `e.describe()`.
+Error.describe := proc(self: Self) -> *str {
+    switch self {
+        .out_of_memory do { return "out of memory"& }
+        .socket => e: do { return e.why.describe() }
+        .no_bus do { return "no message bus is running"& }
+        .no_entry do { return "the message bus didn't let this program in"& }
+        .closed do { return "the message bus closed the connection"& }
+        .timed_out do { return "no answer came in time"& }
+        .refused => r: do { return r.describe() }
+        .wrong_type do { return "a message has values of other types"& }
+        .damaged do { return "a damaged message"& }
+        .bad_name do { return "not a name D-Bus takes"& }
+        .bad_path do { return "not an object path"& }
+        .zero_in_text do { return "a text with a 0 in it"& }
+        .too_long do { return "more than a message can hold"& }
+        .no_files do { return "this message bus doesn't hand over open files"& }
+    }
+};
+
+// What the reason means, in a few words: `e.describe()`.
+Reason.describe := proc(self: Self) -> *str {
+    switch self {
+        .nobody do { return "no program has that name on the message bus"& }
+        .unknown do { return "no such object, interface or method"& }
+        .denied do { return "the call isn't allowed"& }
+        .bad_arguments do { return "the method takes other arguments"& }
+        .timed_out do { return "the called program took too long"& }
+        .other do { return "the called program answered with an error"& }
+    }
+};

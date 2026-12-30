@@ -1,0 +1,2 @@
+// dbus needs no packages.
+nox_version := "0.1.0-dev.1";

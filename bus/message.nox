@@ -1,0 +1,270 @@
+// Messages: what each says besides its values, and how one is read from
+// and written to the wire.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+decode := import("decode.nox");
+Error := import("error.nox").Error;
+encode := import("encode.nox");
+checking := import("check.nox");
+
+export { Kind, Message, Outgoing, write_message, bytes_of, NO_REPLY, NO_START, MAY_ASK }
+
+os := std.os;
+Stream := std.stream.Stream;
+From := decode.From;
+Any := decode.Any;
+
+// What a message is.
+Kind := union {
+    call:,                  // somebody asks this program to do something
+    reply:,                 // the answer to a call of ours
+    refusal:,               // the answer to one that went wrong
+    signal:,                // something happened
+};
+
+// A message that came. Its texts, and those among its values, are its own
+// memory: they last until `drop`.
+Message := struct {
+    kind: Kind,
+    serial: u32,                // its sender's number for it
+    reply_to: u32 = 0,          // the call it answers (`reply` and `refusal`)
+    path: *str = ""&,           // the object asked, or the one a signal is from
+    interface: *str = ""&,
+    member: *str = ""&,         // the method or the signal
+    error: *str = ""&,          // a refusal's name, "org.freedesktop.DBus.Error.AccessDenied"
+    sender: *str = ""&,         // who sent it, by the name the bus gave it (":1.42")
+    signature: *str = ""&,      // the types of its values
+    wants_reply: bool = false,  // whether the caller waits for an answer
+    values: From,
+    damaged: bool = false,      // (never in one that a program gets)
+    memory: *mut []u64,
+    files: *mut []decode.Held,  // the open files that came along
+    a: Allocator,
+    stream: Stream,
+};
+
+// Frees the message and closes the files nobody took out of it.
+Message.drop := proc(this: *mut Self) {
+    for f: in this*.files {
+        if !f*.taken { std.fs.File{ .handle = f*.handle }.close(this*.stream) }
+    }
+    if this*.files.len > 0 { this*.a.free(this*.files) }
+    this*.a.free(this*.memory);
+    this* = undefined;
+};
+
+// Its values, as a tuple or as a struct with a field for each:
+//
+//   (name:, size:) = try m&.read((*str, u32));
+//
+// `.wrong_type` when they are of other types.
+Message.read := proc(this: *Self, T: type) -> Result(Error, T) {
+    if !this*.signature.eq(types.body_signature(T)) { return .wrong_type }
+    if T == () {
+        return .{ .ok = () };
+    } else {
+        at: usize = 0;
+        return decode.in_a_row(T, this*.values, at mut&);
+    }
+};
+
+// Whether it is the signal `member` of `interface`.
+Message.is_signal := proc(this: *Self, interface: *str, member: *str) -> bool {
+    return this*.kind == .signal and this*.member.eq(member) and this*.interface.eq(interface);
+};
+
+// Whether it answers the call that `Bus.ask` gave `serial` for.
+Message.answers := proc(this: *Self, serial: u32) -> bool {
+    return this*.reply_to == serial and (this*.kind == .reply or this*.kind == .refusal);
+};
+
+// Takes an open file out of the message: it stays open after `drop`, and is
+// yours to close.
+Message.take := proc(this: *mut Self, file: types.Fd) -> os.Handle {
+    for f: in this*.files {
+        if f*.handle == file.handle { f*.taken = true }
+    }
+    return file.handle;
+};
+
+// Its first value when that is a text, else "". A refusal says there why,
+// for a person to read.
+Message.first_text := proc(this: *Self) -> *str {
+    if !this*.signature.starts_with("s"&) { return ""& }
+    at: usize = 0;
+    return decode.take(*str, this*.values, at mut&);
+};
+
+// ------------------------------------------------------------ reading
+
+// The numbers of a header's fields.
+PATH: u8 = 1;
+INTERFACE: u8 = 2;
+MEMBER: u8 = 3;
+ERROR: u8 = 4;
+REPLY_TO: u8 = 5;
+TO: u8 = 6;
+SENDER: u8 = 7;
+SIGNATURE: u8 = 8;
+FILES: u8 = 9;
+
+// The fields of a checked header.
+header_fields := proc(bytes: *[]u8) -> decode.Array((u8, Any)) {
+    at: usize = 12;
+    return decode.take(decode.Array((u8, Any)), .{ .bytes = bytes, .files = std.mem.empty(decode.Held) }, at mut&);
+};
+
+// Reads the header of the message in `memory`, whose `len` bytes are all
+// there: how many open files came with it, or null when it isn't a message
+// a program could do something with.
+Message.open := proc(this: *mut Self, len: usize) -> ?u32 {
+    bytes := bytes_of(this*.memory)[0..len];
+    fields_end := checking.HEADER + usize.from(u32.read(bytes[12..16], .big) if bytes[0]* == 'B' else u32.read(bytes[12..16], .little));
+    if checking.check_header(bytes, fields_end) != .ok { return null }
+    switch bytes[1]* {
+        1 do { this*.kind = .call }
+        2 do { this*.kind = .reply }
+        3 do { this*.kind = .refusal }
+        4 do { this*.kind = .signal }
+        else { return null }
+    }
+    this*.wants_reply = this*.kind == .call and bytes[2]* & NO_REPLY == 0;
+    this*.serial = u32.read(bytes[8..12], .little);
+    fields := header_fields(bytes);
+    files: u32 = 0;
+    while fields mut&.next()? => f: {
+        switch f.0 {
+            PATH do { this*.path = (f.1.maybe(types.Path)? orelse return null).text }
+            INTERFACE do { this*.interface = f.1.maybe(*str)? orelse return null }
+            MEMBER do { this*.member = f.1.maybe(*str)? orelse return null }
+            ERROR do { this*.error = f.1.maybe(*str)? orelse return null }
+            REPLY_TO do { this*.reply_to = f.1.maybe(u32)? orelse return null }
+            SENDER do { this*.sender = f.1.maybe(*str)? orelse return null }
+            SIGNATURE do { this*.signature = (f.1.maybe(types.Signature)? orelse return null).text }
+            FILES do { files = f.1.maybe(u32)? orelse return null }
+            else { }
+        }
+    }
+    if this*.sender.len > types.LONGEST_NAME { return null }
+    switch this*.kind {
+        .call do {
+            if this*.path.len == 0 or this*.member.len == 0 { return null }
+        }
+        .signal do {
+            if this*.path.len == 0 or this*.interface.len == 0 or this*.member.len == 0 { return null }
+        }
+        .reply do {
+            if this*.reply_to == 0 { return null }
+        }
+        .refusal do {
+            if this*.reply_to == 0 or this*.error.len == 0 { return null }
+        }
+    }
+    return files;
+};
+
+// Looks at its values, with the open files that came: whether they are
+// what the signature says.
+Message.check := proc(this: *mut Self, len: usize) -> bool {
+    bytes := bytes_of(this*.memory)[0..len];
+    // (the header's numbers are turned around by now)
+    values := bytes[(checking.HEADER + usize.from(u32.read(bytes[12..16], .little)) + 7) / 8 * 8..];
+    this*.values = .{ .bytes = values, .files = this*.files };
+    return checking.check(values, this*.signature, u32.truncate(this*.files.len), bytes[0]* == 'B') == .ok;
+};
+
+bytes_of := proc(words: *mut []u64) -> *mut []u8 { return ([*mut]u8).from(words.ptr)[0..words.len * 8] };
+
+// ------------------------------------------------------------ writing
+
+NO_REPLY: u8 = 1;               // the caller doesn't wait for an answer
+NO_START: u8 = 2;               // don't start the program if it isn't running
+MAY_ASK: u8 = 4;                // the person may be asked for a password
+
+LONGEST: usize = 0x800_0000;    // a message has at most 128 MiB
+
+// What a message to be sent says besides its values ("": nothing).
+Outgoing := struct {
+    kind: Kind,
+    flags: u8 = 0,
+    serial: u32,
+    reply_to: u32 = 0,
+    to: *str = ""&,
+    path: *str = ""&,
+    interface: *str = ""&,
+    member: *str = ""&,
+    error: *str = ""&,
+};
+
+// Whether a `T` may have open files in it, so that a message with one says
+// how many.
+has_files := proc(T: type) -> compl bool {
+    switch types.shape_of(T) {
+        types.FILE do { return true }
+        types.SLICE do { return has_files(T.child.child) }
+        types.ARRAY do { return has_files(T.child) }
+        types.EACH do { return has_files(T.each_of) }
+        types.VARIANT do { return has_files(T.variant_of) }
+        types.FIELDS do { return has_files(T.fields_of) }
+        types.ENTRY, types.RECORD do {
+            for f: in T.fields {
+                if has_files(f.value_type) { return true }
+            }
+        }
+        types.CHOICE do {
+            for w: in T.variants {
+                if w.value_type != Any and has_files(w.value_type) { return true }
+            }
+        }
+        else { }
+    }
+    return false;
+};
+
+with T: type {
+    // Writes a whole message at the start of `w`.
+    write_message := proc(w: *mut encode.Encoder, m: *Outgoing, values: T) -> Result(Error) {
+        kind: u8 = 1;
+        switch m*.kind {
+            .call do { }
+            .reply do { kind = 2 }
+            .refusal do { kind = 3 }
+            .signal do { kind = 4 }
+        }
+        try w.bytes(['l', kind, m*.flags, 1]&);
+        try w.number(u32.from(0));              // how long its values are, below
+        try w.number(m*.serial);
+        fields := try w.begin(8);
+        if T != () and has_files(T) { try w.field(FILES, u32.from(0)) }       // (the first, at a known place)
+        if m*.path.len > 0 { try w.field(PATH, types.Path{ m*.path }) }
+        if m*.interface.len > 0 { try w.field(INTERFACE, m*.interface) }
+        if m*.member.len > 0 { try w.field(MEMBER, m*.member) }
+        if m*.error.len > 0 { try w.field(ERROR, m*.error) }
+        if m*.reply_to != 0 { try w.field(REPLY_TO, m*.reply_to) }
+        if m*.to.len > 0 { try w.field(TO, m*.to) }
+        signature := types.body_signature(T);
+        if signature.len > 0 { try w.field(SIGNATURE, types.Signature{ signature }) }
+        try w.end(fields);
+        try w.step_to(8);
+        start := w*.out*.elems.len;
+        try w.body(values);
+        whole := w*.out*.elems;
+        if whole.len > LONGEST { return .too_long }
+        u32.from(whole.len - start).write(whole[4..8], .little);
+        if T != () and has_files(T) {
+            u32.from(w*.files*.elems.len).write(whole[FILES_AT..FILES_AT + 4], .little);
+        }
+        return .ok;
+    };
+
+    // One of a header's fields: its number and a variant.
+    encode.Encoder.field := proc(this: *mut Self, number: u8, v: T) -> Result(Error) {
+        try this.step_to(8);
+        try this.bytes([number]&);
+        try this.signature(types.signature_of(T));
+        return this.value(v);
+    };
+}
+
+FILES_AT: usize = 20;           // after the header, the field's number and its signature

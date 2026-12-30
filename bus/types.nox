@@ -1,0 +1,339 @@
+// Which Nox type is which D-Bus type, worked out by the compiler: a
+// value's signature, its alignment, and the types D-Bus has that Nox
+// hasn't (object paths, open files, variants, dictionaries).
+std := import("std.nox");
+using std.prelude;
+
+export {
+    Path,
+    Signature,
+    Fd,
+    Variant,
+    variant,
+    Entry,
+    Fields,
+    fields,
+    Each,
+    each,
+    LONGEST_NAME,
+    whole_number,
+    NUMBER,
+    BOOLEAN,
+    TEXT,
+    PATH,
+    SIGNATURE,
+    FILE,
+    SLICE,
+    ARRAY,
+    ENTRY,
+    RECORD,
+    VARIANT,
+    CHOICE,
+    ANY,
+    ITEMS,
+    FIELDS,
+    EACH,
+    NONE,
+    shape_of,
+    unfit,
+    signature_of,
+    body_signature,
+    align_of,
+    path_ok,
+    interface_ok,
+    member_ok,
+    name_ok,
+}
+
+os := std.os;
+
+// An object's path: "/org/example/Player".
+Path := struct { text: *str };
+
+// A D-Bus signature as a value: "a{sv}".
+Signature := struct { text: *str };
+
+// An open file that goes along with a message. In one that came it belongs
+// to the message, which closes it with `drop`, unless `Message.take` took
+// it; one that is sent stays yours.
+Fd := struct { handle: os.Handle };
+
+// A value sent as a variant (`v`), which says its type to whoever gets it:
+// `dbus.variant(5)`. (One that came is read as an `Any`.)
+Variant := proc(T: type) -> type {
+    return struct { value: T };
+};
+
+// An entry of a dictionary: `*[]dbus.Entry(*str, u32)` is sent as `a{su}`.
+Entry := proc(K: type, V: type) -> type {
+    return struct { key: K, value: V };
+};
+
+// A struct sent as a dictionary of its fields (`a{sv}`), as options and
+// properties are: `dbus.fields(.{ .title = title, .multiple = true })`.
+// Optional fields that are null are left out. When one is read, what the
+// struct doesn't name is skipped, and a field that didn't come, or came
+// with another type, keeps its default. (A whole number of another type is
+// taken when it fits.)
+Fields := proc(T: type) -> type {
+    return struct { value: T };
+};
+
+// An array (`a`) of `T` whose items the `next` of an iterator makes one
+// after the other while the message is written, so that no list of them is
+// needed: `dbus.each(*str, names)`.
+Each := proc(T: type, I: type) -> type {
+    return struct { items: I };
+};
+
+with T: type {
+    // `value` as a variant.
+    variant := proc(value: T) -> Variant(T) { return .{ .value = value } };
+    Variant(T).variant_of := T;
+}
+
+with K: type, V: type {
+    Entry(K, V).entry_of := (K, V);
+}
+
+with T: type {
+    require(T.is.struct());
+
+    // The fields of `value` as a dictionary `a{sv}`.
+    fields := proc(value: T) -> Fields(T) { return .{ .value = value } };
+    Fields(T).fields_of := T;
+}
+
+with I: type {
+    // What the `next` of `items` gives until it gives null, as an array.
+    each := proc(T: type, items: I) -> Each(T, I) { return .{ .items = items } };
+}
+
+with T: type, I: type {
+    Each(T, I).each_of := T;
+}
+
+// How a Nox type is written in D-Bus's terms. (Numbers, because a procedure
+// can give the compiler only a number, a bool or a type to work with.)
+NUMBER: u8 = 1;         // y n q i u x t d: the same bytes as in memory
+BOOLEAN: u8 = 2;
+TEXT: u8 = 3;           // s
+PATH: u8 = 4;           // o
+SIGNATURE: u8 = 5;      // g
+FILE: u8 = 6;           // h
+SLICE: u8 = 7;          // *[]T: a
+ARRAY: u8 = 8;          // [N]T: a
+ENTRY: u8 = 9;          // {kv}
+RECORD: u8 = 10;        // a struct or a tuple: (...)
+VARIANT: u8 = 11;       // Variant(T): v
+CHOICE: u8 = 12;        // a union: v, whose type says which
+ANY: u8 = 13;           // Any: v
+ITEMS: u8 = 14;         // Array(T): a
+FIELDS: u8 = 15;        // Fields(T): a{sv}
+EACH: u8 = 16;          // Each(T, I): a
+NONE: u8 = 17;
+
+// The shape of `T`; NONE when D-Bus has nothing for it.
+shape_of := proc(T: type) -> compl u8 {
+    if T == bool { return BOOLEAN }
+    if T == *str or T == *mut str { return TEXT }
+    if T == Path { return PATH }
+    if T == Signature { return SIGNATURE }
+    if T == Fd { return FILE }
+    if number_letter(T) != 0 { return NUMBER }
+    if T.is.slice() { return SLICE }
+    if T.is.array() { return ARRAY }
+    if T.has.decl("variant_of") { return VARIANT }
+    if T.has.decl("entry_of") { return ENTRY }
+    if T.has.decl("fields_of") { return FIELDS }
+    if T.has.decl("each_of") { return EACH }
+    if T.has.decl("array_of") { return ITEMS }
+    if T.has.decl("any_of") { return ANY }
+    if T.is.struct() or T.is.tuple() { return RECORD }
+    if T.is.union() { return CHOICE }
+    return NONE;
+};
+
+number_letter := proc(T: type) -> compl u8 {
+    if T == u8 { return 'y' }
+    if T == i16 { return 'n' }
+    if T == u16 { return 'q' }
+    if T == i32 { return 'i' }
+    if T == u32 { return 'u' }
+    if T == i64 { return 'x' }
+    if T == u64 { return 't' }
+    if T == f64 { return 'd' }
+    return 0;
+};
+
+whole_number := proc(T: type) -> compl bool { return number_letter(T) != 0 and T != f64 };
+
+// The error for a type that D-Bus has nothing for.
+unfit := proc(T: type) {
+    require(false, f"D-Bus has no type for {T.name}");
+};
+
+// ------------------------------------------------------------ signatures
+
+// The signature of a `T`, "a{sv}": known when the program is built.
+signature_of := proc(T: type) -> *str {
+    static text: [length(T)]u8 = spelled(T);
+    return (*str).from_unchecked(text&[..]);
+};
+
+// The signature of a message's body: the types of a tuple's items or of a
+// struct's fields, one after the other (`()`: a body without values).
+body_signature := proc(T: type) -> *str {
+    if T == () {
+        return ""&;
+    } else {
+        require(shape_of(T) == RECORD, "a message's values are a tuple, `(5, \"text\"&)` or `(5,)`, or a struct with a field for each");
+        whole := signature_of(T);
+        return whole.part(1, whole.len - 1);
+    }
+};
+
+spelled := proc(T: type) -> [length(T)]u8 {
+    out: [length(T)]u8 = undefined;
+    _ = spell(T, out mut&[..]);
+    return out;
+};
+
+// How many letters the signature of `T` has.
+length := proc(T: type) -> usize {
+    switch shape_of(T) {
+        SLICE do { return 1 + length(T.child.child) }
+        ARRAY do { return 1 + length(T.child) }
+        ITEMS do { return 1 + length(T.array_of) }
+        EACH do { return 1 + length(T.each_of) }
+        FIELDS do { return 5 }
+        ENTRY, RECORD do {
+            n: usize = 2;
+            for f: in T.fields { n += length(f.value_type) }
+            return n;
+        }
+        NONE do { unfit(T) }
+        else { }
+    }
+    return 1;
+};
+
+// Writes the signature of `T` at the start of `out`; its length.
+spell := proc(T: type, out: *mut []u8) -> usize {
+    switch shape_of(T) {
+        NUMBER do { out[0]* = number_letter(T) }
+        BOOLEAN do { out[0]* = 'b' }
+        TEXT do { out[0]* = 's' }
+        PATH do { out[0]* = 'o' }
+        SIGNATURE do { out[0]* = 'g' }
+        FILE do { out[0]* = 'h' }
+        VARIANT, CHOICE, ANY do { out[0]* = 'v' }
+        SLICE do {
+            out[0]* = 'a';
+            return 1 + spell(T.child.child, out[1..]);
+        }
+        ARRAY do {
+            out[0]* = 'a';
+            return 1 + spell(T.child, out[1..]);
+        }
+        ITEMS do {
+            out[0]* = 'a';
+            return 1 + spell(T.array_of, out[1..]);
+        }
+        EACH do {
+            out[0]* = 'a';
+            return 1 + spell(T.each_of, out[1..]);
+        }
+        FIELDS do {
+            std.mem.copy(out[0..5], "a{sv}"&);
+            return 5;
+        }
+        ENTRY, RECORD do {
+            out[0]* = '{' if shape_of(T) == ENTRY else '(';
+            n: usize = 1;
+            for f: in T.fields { n += spell(f.value_type, out[n..]) }
+            out[n]* = '}' if shape_of(T) == ENTRY else ')';
+            return n + 1;
+        }
+        else { unfit(T) }
+    }
+    return 1;
+};
+
+// At which multiple of bytes a `T` starts.
+align_of := proc(T: type) -> compl usize {
+    switch shape_of(T) {
+        NUMBER do { return T.size }
+        SIGNATURE, VARIANT, CHOICE, ANY do { return 1 }
+        RECORD, ENTRY do { return 8 }
+        else { return 4 }
+    }
+};
+
+// ------------------------------------------------------------ names
+//
+// The bus ends the connection of a program that sends it a name or a path
+// it wouldn't take, so they are looked at before they are sent.
+
+letter := proc(c: u8) -> bool {
+    return c >= 'a' and c <= 'z' or c >= 'A' and c <= 'Z' or c == '_';
+};
+
+digit := proc(c: u8) -> bool { return c >= '0' and c <= '9' };
+
+// "/" or "/one/two": letters, digits and `_` between the slashes.
+path_ok := proc(path: *str) -> bool {
+    if path.len == 0 or path[0]* != '/' { return false }
+    if path.len == 1 { return true }
+    last: u8 = 0;
+    for c: in path {
+        if c* == '/' {
+            if last == '/' { return false }
+        } else if !letter(c*) and !digit(c*) {
+            return false;
+        }
+        last = c*;
+    }
+    return last != '/';
+};
+
+LONGEST_NAME: usize = 255;
+
+// The name of a method, a signal or a property's: "PlayPause".
+member_ok := proc(name: *str) -> bool {
+    if name.len == 0 or name.len > LONGEST_NAME or digit(name[0]*) { return false }
+    for c: in name {
+        if !letter(c*) and !digit(c*) { return false }
+    }
+    return true;
+};
+
+// "org.example.Player": at least two parts, none starting with a digit.
+interface_ok := proc(name: *str) -> bool { return dotted(name, false) };
+
+// A program's name on the bus: "org.example.Player", or the one the bus
+// gave it, ":1.42". They may have a `-`, which interfaces can't.
+name_ok := proc(name: *str) -> bool {
+    if name.len > 0 and name[0]* == ':' { return name.len <= LONGEST_NAME and dotted_parts(name[1..], true, true) }
+    return dotted(name, true);
+};
+
+dotted := proc(name: *str, dash: bool) -> bool {
+    return name.len <= LONGEST_NAME and dotted_parts(name, dash, false);
+};
+
+dotted_parts := proc(name: *[]u8, dash: bool, digits_first: bool) -> bool {
+    parts: usize = 0;
+    start := true;
+    for c: in name {
+        if c* == '.' {
+            if start { return false }
+            start = true;
+            continue;
+        }
+        if !letter(c*) and !(dash and c* == '-') and !(digit(c*) and (digits_first or !start)) { return false }
+        if start { parts += 1 }
+        start = false;
+    }
+    return !start and parts >= 2;
+};

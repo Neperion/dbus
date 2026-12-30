@@ -1,0 +1,313 @@
+// What goes over the wire: values written, looked at and read again, the
+// examples of the D-Bus specification, messages with the big end first, and
+// damaged ones.
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+types := import("../bus/types.nox");
+decode := import("../bus/decode.nox");
+encode := import("../bus/encode.nox");
+checking := import("../bus/check.nox");
+address := import("../bus/address.nox");
+message := import("../bus/message.nox");
+rules := import("../bus/rules.nox");
+dbus := import("../dbus.nox");
+
+Handle := std.os.Handle;
+Bytes := List(u8);
+Handles := List(Handle);
+
+// A value read out of its own bytes, for the comparisons below.
+Written := struct { bytes: Bytes = .{ }, files: Handles = .{ } };
+
+Written.drop := proc(this: *mut Self) {
+    this*.bytes mut&.drop(allocator);
+    this*.files mut&.drop(allocator);
+};
+
+with T: type {
+    // `values` as a message's body.
+    write := proc(into: *mut Written, values: T) -> Result(dbus.Error) {
+        into*.bytes mut&.clear();
+        w := encode.Encoder{ .a = allocator, .out = into*.bytes mut&, .files = into*.files mut& };
+        return w mut&.body(values);
+    };
+}
+
+// The bytes, once they are what they say they are.
+from := proc(w: *Written, signature: *str) -> Result(Error, decode.From) {
+    try expect(checking.check(w*.bytes.elems, signature, u32.from(w*.files.elems.len), false) == .ok);
+    return decode.From{ .bytes = w*.bytes.elems, .files = std.mem.empty(decode.Held) };
+};
+
+read := proc(T: type, f: decode.From) -> T {
+    at: usize = 0;
+    return decode.in_a_row(T, f, at mut&);
+};
+
+// ------------------------------------------------------------ signatures
+
+Entry := types.Entry;
+Pair := struct { a: u32, b: *str };
+Value := union { text: *str, number: i32, pair: Pair, other: decode.Any };
+
+test_signatures := proc() -> Result(Error) {
+    try expect(types.signature_of(*str).eq("s"&) and types.signature_of(*mut str).eq("s"&) and types.signature_of(u8).eq("y"&) and types.signature_of(bool).eq("b"&));
+    try expect(types.signature_of(Pair).eq("(us)"&) and types.signature_of((u32, Pair)).eq("(u(us))"&));
+    try expect(types.signature_of(*[]Entry(*str, Value)).eq("a{sv}"&) and types.signature_of(decode.Dict(*str, decode.Any)).eq("a{sv}"&));
+    try expect(types.signature_of([3]f64).eq("ad"&) and types.signature_of(*[]*[]i16).eq("aan"&));
+    try expect(types.signature_of(types.Path).eq("o"&) and types.signature_of(types.Signature).eq("g"&) and types.signature_of(types.Fd).eq("h"&));
+    try expect(types.body_signature((u64, i64, u16)).eq("txq"&) and types.body_signature(Pair).eq("us"&) and types.body_signature(()).eq(""&));
+
+    good := [""&, "a{sv}"&, "(ii)"&, "aai"&, "a(ia{sv}av)u"&, "a{s(ii)}"&, "(((y)))"&, "vvv"&];
+    for s: in good {
+        x := checking.Signed{ .text = s };
+        try expect(x mut&.read());
+    }
+    bad := ["()"&, "a"&, "{sv}"&, "a{vs}"&, "a{s}"&, "a{sss}"&, "a{(i)s}"&, "z"&, "(i"&, "i)"&, "(a)"&, "a{sv"&, "}"&, "a{"&];
+    for s: in bad {
+        x := checking.Signed{ .text = s };
+        try expect(!x mut&.read());
+    }
+    // no deeper than 32 arrays or 32 structs
+    deep: [300]u8 = ['a'].repeat(300);
+    deep[32] = 'i';
+    x := checking.Signed{ .text = deep&[0..33] };
+    try expect(x mut&.read());
+    y := checking.Signed{ .text = deep&[0..34] };
+    deep[32] = 'a';
+    deep[33] = 'i';
+    try expect(!y mut&.read());
+    long: [256]u8 = ['i'].repeat(256);
+    z := checking.Signed{ .text = long&[..] };
+    try expect(!z mut&.read());
+    return .ok;
+};
+
+// ------------------------------------------------------------ values
+
+test_specification := proc() -> Result(Error) {
+    // the examples of "Marshaling (Wire Format)", with the small end first
+    w := Written{ };
+    defer w mut&.drop();
+    try expect(write(w mut&, ("foo"&, "+"&, "bar"&)) == .ok);
+    try expect(w.bytes.elems.eq("\x03\0\0\0foo\0\x01\0\0\0+\0\0\0\x03\0\0\0bar\0"&));
+    try expect(write(w mut&, ([i64.from(5)],)) == .ok);
+    try expect(w.bytes.elems.eq("\x08\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0"&));
+    // an empty array of 8-byte values still steps to where the first would be
+    try expect(write(w mut&, (std.mem.empty(i64), u8.from(7))) == .ok);
+    try expect(w.bytes.elems.eq("\0\0\0\0\0\0\0\0\x07"&));
+    try expect(write(w mut&, (types.variant(u32.from(1)), types.Signature{ "a{sv}"& })) == .ok);
+    try expect(w.bytes.elems.eq("\x01u\0\0\x01\0\0\0\x05a{sv}\0"&));
+    return .ok;
+};
+
+Down := struct { n: u32 };
+Down.next := proc(this: *mut Self) -> ?Pair {
+    if this*.n == 0 { return null }
+    this*.n -= 1;
+    return Pair{ this*.n, "item"& };
+};
+
+Settings := struct { volume: f64 = 0.5, name: ?*str, count: u32 = 9, kind: ?u32 };
+
+test_values := proc() -> Result(Error) {
+    w := Written{ };
+    defer w mut&.drop();
+    v := (u8.from(200), true, i16.from(-3), u16.from(40000), i32.from(-70000), u32.from(3000000000), i64.min, u64.max, 0.1, "grüße"&, types.Path{ "/a/b_1"& });
+    try expect(write(w mut&, v) == .ok);
+    got := read(v.type, try from(w&, types.body_signature(v.type)));
+    try expect(got.0 == 200 and got.1 and got.2 == -3 and got.3 == 40000 and got.4 == -70000 and got.5 == 3000000000);
+    try expect(got.6 == i64.min and got.7 == u64.max and got.8 == 0.1 and got.9.eq("grüße"&) and got.10.text.eq("/a/b_1"&));
+
+    // arrays: numbers all at once and one by one, texts, structs, arrays in arrays
+    lists := ([u16.from(1), 2, 3], ["a"&, "bc"&], [Pair{ 1, "x"& }, .{ 2, "y"& }], types.each(Pair, Down{ 3 }), [[u8.from(1), 2], [u8.from(3), 4]]);
+    try expect(write(w mut&, lists) == .ok);
+    all := read((*[]u16, decode.Array(*str), decode.Array(Pair), decode.Array(Pair), decode.Array(*[]u8)), try from(w&, types.body_signature(lists.type)));
+    try expect(all.0.eq([1, 2, 3]&) and usize.from(all.0.ptr) % 2 == 0);
+    try expect(all.1 mut&.next()?.eq("a"&) and all.1 mut&.next()?.eq("bc"&) and all.1 mut&.next() == null and all.1&.empty());
+    try expect(all.2 mut&.next()?.b.eq("x"&) and all.2 mut&.next()?.a == 2 and all.2 mut&.next() == null);
+    n: u32 = 3;
+    while all.3 mut&.next()? => p: {
+        n -= 1;
+        try expect(p.a == n and p.b.eq("item"&));
+    }
+    try expect(n == 0);
+    try expect(all.4 mut&.next()?.eq([1, 2]&) and all.4 mut&.next()?.eq([3, 4]&) and all.4 mut&.next() == null);
+    return .ok;
+};
+
+test_variants := proc() -> Result(Error) {
+    w := Written{ };
+    defer w mut&.drop();
+    halves: [2]f64 = [1.5, 2.5];
+    // a dictionary of values of several types, from a union's
+    entries := [Entry(*str, Value){ "one"&, .{ .number = 1 } }, .{ "two"&, .{ .text = "zwei"& } }, .{ "three"&, .{ .pair = .{ 3, "drei"& } } }];
+    try expect(write(w mut&, (entries&[..], types.variant(halves))) == .ok);
+    f := try from(w&, "a{sv}v"&);
+    got := read((decode.Dict(*str, Value), Value), f);
+    try expect(got.0&.get("one"&)?.number == 1 and got.0&.get("two"&)?.text.eq("zwei"&) and got.0&.get("three"&)?.pair.a == 3 and got.0&.get("four"&) == null);
+    // what is none of its types is there as it came
+    try expect(got.1.other.signature.eq("ad"&) and got.1.other.as(*[]f64).ok.eq([1.5, 2.5]&) and got.1.other.as(*str) == .err and got.1.other.maybe(u32) == null);
+
+    // what came is sent on as it is, also from another place in the message
+    v := Written{ };
+    defer v mut&.drop();
+    try expect(write(v mut&, (u8.from(1), read((decode.Array(Entry(*str, decode.Any)), decode.Any), f).1, types.each(Entry(*str, decode.Any), read((decode.Array(Entry(*str, decode.Any)), decode.Any), f).0))) == .ok);
+    on := read((u8, Value, decode.Dict(*str, Value)), try from(v&, "yva{sv}"&));
+    try expect(on.1.other.as(*[]f64).ok.eq([1.5, 2.5]&) and on.2&.get("three"&)?.pair.b.eq("drei"&) and on.2&.get("one"&)?.number == 1);
+    return .ok;
+};
+
+Numbers := struct { count: u32 = 7, size: ?i64, small: i64 = 0, bits: u16 = 0 };
+
+// A struct's fields as a dictionary, there and back.
+test_fields := proc() -> Result(Error) {
+    w := Written{ };
+    defer w mut&.drop();
+    nothing: ?u32 = null;
+    try expect(write(w mut&, (types.fields(.{ .volume = 0.25, .name = "x"&, .gone = nothing, .kind = "not a number"&, .unknown = [Pair{ 1, "z"& }] }),)) == .ok);
+    s := read((types.Fields(Settings),), try from(w&, "a{sv}"&)).0.value;
+    try expect(s.volume == 0.25 and s.name?.eq("x"&) and s.count == 9 and s.kind == null);
+    names := read((decode.Dict(*str, decode.Any),), try from(w&, "a{sv}"&)).0;
+    count := 0;
+    while names mut&.next()? => e: {
+        try expect(!e.key.eq("gone"&));
+        count += 1;
+    }
+    try expect(count == 4);
+    // whole numbers of another type, when they fit
+    big: u64 = 1 << 40;
+    try expect(write(w mut&, (types.fields(.{ .count = big, .size = big, .small = i16.from(-3), .bits = u8.from(200) }),)) == .ok);
+    n := read((types.Fields(Numbers),), try from(w&, "a{sv}"&)).0.value;
+    try expect(n.count == 7 and n.size? == 1 << 40 and n.small == -3 and n.bits == 200);
+    return .ok;
+};
+
+test_refused_values := proc() -> Result(Error) {
+    w := Written{ };
+    defer w mut&.drop();
+    try expect(write(w mut&, ("a\0b"&,)).err == .zero_in_text);
+    for p: in [""&, "a"&, "/a/"&, "//"&, "/a//b"&, "/a-b"&, "/ä"&]& { try expect(write(w mut&, (types.Path{ p* },)).err == .bad_path) }
+    try expect(write(w mut&, (types.Path{ "/"& },)) == .ok);
+    return .ok;
+};
+
+test_names := proc() -> Result(Error) {
+    for n: in ["org.example"&, ":1.42"&, "org.a-b.c"&, "a._1"&]& { try expect(types.name_ok(n*)) }
+    for n: in [""&, "org"&, ".org.a"&, "org..a"&, "org.a."&, "org.1a"&, ":"&, ":1"&, "org.ä"&]& { try expect(!types.name_ok(n*)) }
+    try expect(types.interface_ok("org.example.A1"&) and !types.interface_ok("org.a-b"&) and !types.interface_ok("Player"&));
+    try expect(types.member_ok("Play_2"&) and !types.member_ok("2Play"&) and !types.member_ok("a.b"&) and !types.member_ok(""&));
+    return .ok;
+};
+
+test_no_memory := proc() -> Result(Error) {
+    // running out of memory anywhere is an error, and leaves nothing behind
+    for after: in 0..100 {
+        failing := std.heap.FailingAllocator.new(allocator, after);
+        a := failing mut&.allocator();
+        out: Bytes = .{ };
+        defer out mut&.drop(a);
+        files: Handles = .{ };
+        defer files mut&.drop(a);
+        w := encode.Encoder{ .a = a, .out = out mut&, .files = files mut& };
+        if w mut&.body(("text"&, [f64.from(1.5), 2.5], types.fields(.{ .a = "a longer text than there is room for at first"&, .b = u64.max }))) == .ok { return expect(after > 0) }
+    }
+    return expect(false);
+};
+
+// ------------------------------------------------------------ what comes
+
+test_big_end := proc() -> Result(Error) {
+    // the same values from a computer that writes numbers the other way
+    b: [48]u8 = undefined;
+    came: *[]u8 = "\0\0\0\x02hi\0\0\0\0\0\x08\0\0\0\x01\0\0\0\x07\x01u\0\0\0\0\x01\0\0\0\0\x08\x3f\xf8\0\0\0\0\0\0\x12\x34"&;
+    std.mem.copy(b mut&[0..came.len], came);
+    used := b mut&[0..came.len];
+    try expect(checking.check(used, "sauvadq"&, 0, true) == .ok);
+    at: usize = 0;
+    got := decode.in_a_row((*str, *[]u32, decode.Any, *[]f64, u16), decode.From{ .bytes = used, .files = std.mem.empty(decode.Held) }, at mut&);
+    try expect(got.0.eq("hi"&) and got.1.eq([1, 7]&) and got.2.as(u32).ok == 256 and got.3.eq([1.5]&) and got.4 == 0x1234);
+    return .ok;
+};
+
+test_damaged := proc() -> Result(Error) {
+    check := proc(text: *[]u8, signature: *str, files: u32) -> bool {
+        b: [64]u8 = undefined;
+        std.mem.copy(b mut&[0..text.len], text);
+        return checking.check(b mut&[0..text.len], signature, files, false) == .ok;
+    };
+    try expect(check("\x02\0\0\0hi\0"&, "s"&, 0));
+    not_utf8: *[]u8 = "\x02\0\0\0\xff\xfe\0"&;
+    try expect(!check(not_utf8, "s"&, 0));
+    bad := [
+        ("\x02\0\0\0hi"&, "s"&),                        // no 0 after it
+        ("\x02\0\0\0hix"&, "s"&),
+        ("\x02\0\0\0h\0\0"&, "s"&),                     // a 0 in it
+        ("\x7f\0\0\0hi\0"&, "s"&),                     // longer than there is
+        ("\x02\0\0\0hi\0"&, ""&),                       // more than it says
+        ("\x02\0\0\0"&, "b"&),                          // neither true nor false
+        ("\x02\0\0\0//\0"&, "o"&),
+        ("\0\0\0\0"&, "h"&),                            // a file that didn't come
+        ("\x01(\0"&, "g"&),
+        ("\0\0"&, "v"&),                                // a variant of nothing
+        ("\x02ii\0\x01\0\0\0\x01\0\0\0"&, "v"&),        // of two types
+        ("\x05\0\0\0\x01\0\0\0\x01"&, "au"&),           // an array that ends inside an item
+        ("\0\0\0\x7f"&, "ay"&),
+        ("\x03\0\0\0\x02\0\0\0hi\0"&, "as"&),           // items that go on after its end
+        ("\x01"&, "q"&),
+    ];
+    for x: in bad { try expect(!check(x.0, x.1, 0)) }
+    try expect(check("\0\0\0\0"&, "h"&, 1));
+
+    // variants in variants in variants: refused before the stack runs out
+    deep := try allocator.alloc(u8, 3_000_000);
+    defer allocator.free(deep);
+    for i: in 0..1_000_000 { std.mem.copy(deep[i * 3..i * 3 + 3], "\x01v\0"&) }
+    try expect(checking.check(deep, "v"&, 0, false) == .err);
+    return .ok;
+};
+
+// Which signals fit a rule, whoever says they sent them.
+test_rules := proc() -> Result(Error) {
+    m := message.Message{ .kind = .signal, .serial = 1, .path = "/a/b"&, .interface = "org.x.I"&, .member = "M"&, .sender = ":1.5"&, .values = .{ .bytes = std.mem.empty(u8), .files = std.mem.empty(decode.Held) }, .memory = std.mem.empty(u64), .files = std.mem.empty(decode.Held), .a = allocator, .stream = std.Stream.blocking() };
+    from := rules.Rule{ .from = "org.x"& };
+    try expect(rules.fits(from&, m&, ":1.5"&) and !rules.fits(from&, m&, ":1.6"&) and !rules.fits(from&, m&, ""&));
+    // a bus with one program on it signs with that one's full name
+    m.sender = "org.x"&;
+    try expect(rules.fits(from&, m&, ""&) and rules.fits(from&, m&, "org.x"&));
+    for r: in [rules.Rule{ }, .{ .path = "/a/b"& }, .{ .under = "/a"& }, .{ .under = "/"& }, .{ .under = "/a/b"& }, .{ .interface = "org.x.I"&, .member = "M"& }] { try expect(rules.fits(r&, m&, ""&)) }
+    for r: in [rules.Rule{ .path = "/a"& }, .{ .under = "/a/bc"& }, .{ .under = "/a/b/c"& }, .{ .interface = "org.x"& }, .{ .member = "N"& }, .{ .arg0 = "a"& }] { try expect(!rules.fits(r&, m&, ""&)) }
+    // a rule's text can't be left by a name with a ' in it
+    text := try rules.rule_text(allocator, rules.Rule{ .arg0 = "it's"& }&);
+    defer allocator.free(text);
+    return expect(text.eq("type='signal',arg0='it'\\''s'"&));
+};
+
+test_length := proc() -> Result(Error) {
+    huge: *[]u8 = "l\x01\0\x01\xff\xff\xff\xff\x01\0\0\0\xff\xff\xff\xff"&;
+    head := "l\x01\0\x01\x05\0\0\0\x01\0\0\0\x09\0\0\0"&;
+    try expect(checking.whole_length(head, 1000).ok == 16 + 16 + 5 and checking.whole_length(head[0..15], 1000).ok == 0);
+    try expect(checking.whole_length(head, 36) == .err);                                // longer than is taken
+    try expect(checking.whole_length("B\x01\0\x01\0\0\0\x05\0\0\0\x01\0\0\0\x09"&, 1000).ok == 37);
+    try expect(checking.whole_length("x\x01\0\x01\x05\0\0\0\x01\0\0\0\x09\0\0\0"&, 1000) == .err);
+    try expect(checking.whole_length("l\x01\0\x02\x05\0\0\0\x01\0\0\0\x09\0\0\0"&, 1000) == .err);  // another version
+    try expect(checking.whole_length(huge, 0x800_0000) == .err);
+    return .ok;
+};
+
+// ------------------------------------------------------------ addresses
+
+test_addresses := proc() -> Result(Error) {
+    into: [128]u8 = undefined;
+    try expect(address.socket_path("unix:path=/run/user/1000/bus,guid=1234"&, into mut&)?.eq("/run/user/1000/bus"&));
+    try expect(address.socket_path("unix:abstract=/tmp/dbus-X"&, into mut&)?.eq("\0/tmp/dbus-X"&));
+    try expect(address.socket_path("unix:guid=12,path=/a%20b%2Fc"&, into mut&)?.eq("/a b/c"&));
+    for no: in ["tcp:host=localhost,port=1"&, "unix:"&, "unix:path="&, "unix:path=/%2"&, "unix:path=/%zz"&, ""&, "unix:paths=/a"&]& { try expect(address.socket_path(no*, into mut&) == null) }
+    long: [200]u8 = ['a'].repeat(200);
+    std.mem.copy(long mut&[0..10], "unix:path="&);
+    try expect(address.socket_path(long&[..], into mut&) == null);
+    places := address.Places{ .rest = "unix:path=/a;;tcp:x;"& };
+    try expect(places mut&.next()?.eq("unix:path=/a"&) and places mut&.next()?.len == 0 and places mut&.next()?.eq("tcp:x"&) and places mut&.next() == null);
+    return .ok;
+};

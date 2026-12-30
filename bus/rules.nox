@@ -1,0 +1,104 @@
+// Which signals a program listens to. The bus is told them as text; here
+// they are held against every signal that comes, because any program can
+// send one straight to another, whatever that one listens to, and call it
+// somebody else's.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+message := import("message.nox");
+
+export { Rule, valid, rule_text, fits, watches_owner }
+
+// Which signals to hear: those that fit all that is given (null: any).
+//
+//   dbus.Rule{ .from = "org.freedesktop.login1"&, .member = "PrepareForSleep"& }
+Rule := struct {
+    from: ?*str = null,         // the program that sends them, by its name on the bus
+    path: ?*str = null,         // the object they are from
+    under: ?*str = null,        // that object or any below it
+    interface: ?*str = null,
+    member: ?*str = null,
+    arg0: ?*str = null,         // their first value, a text
+};
+
+BUS := "org.freedesktop.DBus";
+
+// Whether the bus would take it.
+valid := proc(r: *Rule) -> bool {
+    if r*.from? => v: {
+        if !types.name_ok(v) { return false }
+    }
+    if r*.path? => v: {
+        if !types.path_ok(v) or r*.under != null { return false }
+    }
+    if r*.under? => v: {
+        if !types.path_ok(v) { return false }
+    }
+    if r*.interface? => v: {
+        if !types.interface_ok(v) { return false }
+    }
+    if r*.member? => v: {
+        if !types.member_ok(v) { return false }
+    }
+    if r*.arg0? => v: {
+        if v.index_of_scalar(0) != null { return false }
+    }
+    return true;
+};
+
+// The rule as the bus reads it; the caller frees it.
+rule_text := proc(a: Allocator, r: *Rule) -> Result(std.mem.AllocError, *str) {
+    out: List(u8) = .{ };
+    failed := true;
+    defer {
+        if failed { out mut&.drop(a) }
+    }
+    try out mut&.extend(a, "type='signal'"&);
+    parts := [("sender"&, r*.from), ("path"&, r*.path), ("path_namespace"&, r*.under), ("interface"&, r*.interface), ("member"&, r*.member), ("arg0"&, r*.arg0)];
+    for part: in parts {
+        v := part.1? orelse continue;
+        try out mut&.extend(a, ","&);
+        try out mut&.extend(a, part.0);
+        try out mut&.extend(a, "='"&);
+        for c: in v {
+            // (a ' can only stand outside of quotes)
+            if c* == '\'' { try out mut&.extend(a, "'\\''"&) } else { try out mut&.append(a, c*) }
+        }
+        try out mut&.extend(a, "'"&);
+    }
+    text := try out mut&.to_owned_slice(a);
+    failed = false;
+    return (*str).from_unchecked(text);
+};
+
+// Whether the sender's name has an owner to keep an eye on: not one the bus
+// gave itself (":1.42"), nor the bus's own.
+watches_owner := proc(name: *str) -> bool {
+    return !name.starts_with(":"&) and !name.eq(BUS&);
+};
+
+// Whether `m`, a signal, is one the rule means. `owner` is the unique name
+// of who has the name `from` just now ("" when nobody has).
+fits := proc(r: *Rule, m: *message.Message, owner: *str) -> bool {
+    if r*.from? => from: {
+        // (a bus of its own, as input methods have, signs with its full name)
+        if !m*.sender.eq(from) and (owner.len == 0 or !m*.sender.eq(owner)) { return false }
+    }
+    if r*.path? => path: {
+        if !m*.path.eq(path) { return false }
+    }
+    if r*.under? => above: {
+        inside := above.len == 1 or m*.path.starts_with(above) and (m*.path.len == above.len or m*.path[above.len]* == '/');
+        if !inside { return false }
+    }
+    if r*.interface? => interface: {
+        if !m*.interface.eq(interface) { return false }
+    }
+    if r*.member? => member: {
+        if !m*.member.eq(member) { return false }
+    }
+    if r*.arg0? => arg0: {
+        if !m*.signature.starts_with("s"&) or !m.first_text().eq(arg0) { return false }
+    }
+    return true;
+};

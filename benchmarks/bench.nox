@@ -1,0 +1,72 @@
+// How long this library takes, for benchmarks/bench.c to be held against:
+//
+//   dbus-run-session -- nox run -O fast benchmarks/bench.nox
+std := import("std.nox");
+using std.prelude;
+dbus := import("../dbus.nox");
+
+Stream := std.stream.Stream;
+BUS := dbus.Object{ "org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"& };
+
+ROUNDS: usize = 20000;
+MESSAGES: usize = 50000;
+
+// The time of each of `n`, in nanoseconds: the fastest of five rounds.
+time := proc(bus: *mut dbus.Bus, what: proc(bus: *mut dbus.Bus) -> Result(dbus.Error), name: *str, n: usize) -> Result(dbus.Error) {
+    best: i64 = i64.max;
+    for _ in 0..5 {
+        from := bus*.stream.now(.monotonic);
+        try what(bus);
+        best = std.math.min(best, bus*.stream.now(.monotonic) - from);
+    }
+    println(f"{name}: {best / i64.from(n)} ns");
+    return .ok;
+};
+
+calls := proc(bus: *mut dbus.Bus) -> Result(dbus.Error) {
+    for _ in 0..ROUNDS {
+        answer := try bus.call(BUS, "GetId"&, (), .{ });
+        answer mut&.drop();
+    }
+    return .ok;
+};
+
+// Signals this program sends itself, 100 at a time, each a dictionary of
+// five values that is read whole.
+signals := proc(bus: *mut dbus.Bus) -> Result(dbus.Error) {
+    sum: u64 = 0;
+    for _ in 0..MESSAGES / 100 {
+        for i: u32 in 0..100 {
+            try bus.emit("/org/example/Player"&, "org.example.Player"&, "Changed"&, ("song"&, dbus.fields(.{ .title = "A song's title"&, .artist = "Somebody"&, .length = i, .volume = 0.5, .playing = true })));
+        }
+        for _ in 0..100 {
+            m := (try bus.next(null))? orelse return .closed;
+            defer m mut&.drop();
+            (_:, values:) = try m&.read((*str, dbus.Dict(*str, dbus.Any)));
+            while values mut&.next()? => e: {
+                if e.value.maybe(u32)? => v: { sum += v }
+                if e.value.maybe(*str)? => v: { sum += v.len }
+                if e.value.maybe(f64)? => v: { sum += u64.from(v) }
+                if e.value.maybe(bool)? => v: { sum += u64.from(1 if v else 0) }
+            }
+        }
+    }
+    if sum == 0 { println("nothing came") }
+    return .ok;
+};
+
+main := proc() -> Result(dbus.Error) {
+    s := Stream.blocking();
+    from := s.now(.monotonic);
+    for _ in 0..200 {
+        bus := try dbus.Bus.session(std.heap.allocator, s);
+        bus mut&.drop();
+    }
+    println(f"a connection: {(s.now(.monotonic) - from) / 200} ns");
+    bus := try dbus.Bus.session(std.heap.allocator, s);
+    defer bus mut&.drop();
+    try time(bus mut&, calls, "a call and its answer"&, ROUNDS);
+    _ = try bus mut&.listen(.{ .interface = "org.example.Player"& });
+    try time(bus mut&, signals, "a signal sent and read"&, MESSAGES);
+    return .ok;
+};
