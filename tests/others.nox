@@ -10,9 +10,11 @@ NAME := "org.example.Counter";
 PATH := "/org/example/Counter";
 
 Case := struct {
-    words: *str,                // the command, NAME and PATH for the counter's
-    says: *str,                 // what it prints, or a part of that
+    words: *str,                // the command, NAME and PATH for the counter's, `~` for a blank in a word
+    says: *str,                 // what it prints, or a part of that, whatever the blanks between
 };
+
+// (each program's calls start by themselves, as the others may not be there)
 
 CASES := [
     Case{ "busctl --user tree NAME"&, "/org/example/Counter"& },
@@ -23,16 +25,19 @@ CASES := [
     .{ "busctl --user call NAME PATH NAME Add s five"&, "Add takes (u), not (s)"& },
     .{ "busctl --user call NAME PATH NAME Remove u 5"&, "has no method Remove"& },
     .{ "busctl --user call NAME /org/example NAME Add u 5"&, "there is no object at /org/example"& },
-    .{ "busctl --user get-property NAME PATH NAME Count Step"&, "u 15\nu 2"& },
+    .{ "busctl --user get-property NAME PATH NAME Count Step"&, "u 15 u 2"& },
     .{ "busctl --user set-property NAME PATH NAME Count u 2"&, "Count can't be changed"& },
-    .{ "busctl --user introspect NAME PATH NAME"&, ".Add                method    u         u"& },
-    .{ "busctl --user introspect NAME PATH NAME"&, ".Full               signal    u"& },
+    .{ "busctl --user introspect NAME PATH NAME"&, ".Add method u u"& },
+    .{ "busctl --user introspect NAME PATH NAME"&, ".Full signal u"& },
+    .{ "gdbus call --session -d NAME -o PATH -m org.freedesktop.DBus.Properties.Set NAME Step <uint32~2>"&, "()"& },
     .{ "gdbus call --session -d NAME -o PATH -m NAME.Reset"&, "()"& },
     .{ "gdbus call --session -d NAME -o PATH -m NAME.Add 3"&, "(uint32 6,)"& },
     .{ "gdbus call --session -d NAME -o PATH -m org.freedesktop.DBus.Properties.GetAll NAME"&, "({'Count': <uint32 6>, 'Step': <uint32 2>},)"& },
-    .{ "gdbus introspect --session -d NAME -o PATH"&, "Add(in  u times,\n          out u total);"& },
+    .{ "gdbus introspect --session -d NAME -o PATH"&, "Add(in u times, out u total);"& },
     .{ "gdbus introspect --session -d NAME -o PATH"&, "readwrite u Step = 2;"& },
-    .{ "dbus-send --session --print-reply --dest=NAME PATH NAME.Add uint32:1"&, "uint32 8"& },
+    .{ "dbus-send --session --print-reply --dest=NAME PATH org.freedesktop.DBus.Properties.Set string:NAME string:Step variant:uint32:3"&, "method return"& },
+    .{ "dbus-send --session --print-reply --dest=NAME PATH NAME.Reset"&, "method return"& },
+    .{ "dbus-send --session --print-reply --dest=NAME PATH NAME.Add uint32:1"&, "uint32 3"& },
     .{ "dbus-send --session --print-reply --dest=NAME PATH org.freedesktop.DBus.Peer.Ping"&, "method return"& },
 ];
 
@@ -40,6 +45,16 @@ CASES := [
 put := proc(a: Allocator, word: *str, old: *str, new: *str) -> Result(std.Error, *str) {
     at := word.index_of(old)? orelse return word;
     return try f"{word.part(0, at)}{new}{word.part(at + old.len, word.len)}".allocate(a);
+};
+
+// `text` with one blank wherever it has some.
+even := proc(a: Allocator, text: *[]u8) -> Result(std.Error, *mut []u8) {
+    out: List(u8) = .{ };
+    with words := text.tokenize(" \n"&) while words mut&.next()? => word: {
+        if out.elems.len > 0 { try out mut&.append(a, ' ') }
+        try out mut&.extend(a, word);
+    }
+    return out.elems;
 };
 
 main := proc() -> Result(std.Error) {
@@ -66,12 +81,13 @@ main := proc() -> Result(std.Error) {
         words: List(*[]u8) = .{ };
         with each := c*.words.tokenize(" "&) while each mut&.next()? => word: {
             named := try put(a, word, "NAME"&, NAME&);
-            try words mut&.append(a, try put(a, named, "PATH"&, PATH&));
+            placed := try put(a, named, "PATH"&, PATH&);
+            try words mut&.append(a, try put(a, placed, "~"&, " "&));
         }
         r := std.process.run(s, a, words.elems, .{ }).ok orelse continue;
         ran += 1;
         said := try f"{r.stdout#s}{r.stderr#s}".allocate(a);
-        if said.index_of(c*.says) == null {
+        if (try even(a, said)).index_of(c*.says) == null {
             println(f"{c*.words}\n  should have said: {c*.says}\n  and said: {said}");
             failed += 1;
         }
