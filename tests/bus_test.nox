@@ -7,6 +7,7 @@ using std.testing;
 dbus := import("../dbus.nox");
 message := import("../bus/message.nox");
 connection := import("../bus/connection.nox");
+encode := import("../bus/encode.nox");
 
 Stream := std.stream.Stream;
 Bus := dbus.Bus;
@@ -223,7 +224,8 @@ test_somebody_elses_name := proc() -> Result(Failure) {
     say := proc(who: *mut Bus, to: *str, what: *str) -> Result(dbus.Error) {
         // straight to one program, whatever that listens to
         m := message.Outgoing{ .kind = .signal, .serial = 0, .to = to, .path = "/"&, .interface = NEWS&, .member = "Said"& };
-        return connection.post(who, m mut&, (what,));
+        values := (what,);
+        return connection.post(who, m mut&, encode.values_of(values.type, values&));
     };
     heard := proc(bus: *mut Bus, what: *str) -> Result(Failure) {
         m := (try bus.next(SECOND))?;
@@ -627,7 +629,8 @@ test_files_without_memory := proc() -> Result(Failure) {
         defer bus mut&.drop();
         for f: in [nothing, zeros], serial: u32 in 1.. {
             m := message.Outgoing{ .kind = .call, .serial = 0, .path = "/"&, .member = "Take"& };
-            try connection.post(other mut&, m mut&, (dbus.Fd{ .handle = f.handle },));
+            values := (dbus.Fd{ .handle = f.handle },);
+            try connection.post(other mut&, m mut&, encode.values_of(values.type, values&));
             try expect(m.serial == serial);
         }
         last := false;

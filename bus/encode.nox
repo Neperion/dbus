@@ -7,7 +7,7 @@ types := import("types.nox");
 decode := import("decode.nox");
 Error := import("error.nox").Error;
 
-export { Encoder }
+export { Encoder, Values, values_of }
 
 os := std.os;
 using types;
@@ -158,14 +158,37 @@ with T: type {
         return this.end(began);
     };
 
-    // The values of a message's body: a tuple's items, or a struct's fields.
-    Encoder.body := proc(this: *mut Self, v: T) -> Result(Error) {
-        if T != () {
-            for f: in T.fields { try this.value(f.get(v)) }
+}
+
+// A message's values, whatever their types: a tuple's items, or a struct's
+// fields. How they are written is all of a call that differs from type to
+// type, so the rest of sending one is in a program once, not once for each
+// kind of call it makes.
+Values := struct {
+    signature: *str,
+    at: [*]u8,
+    write_at: *proc(w: *mut Encoder, at: [*]u8) -> Result(Error),
+};
+
+Values.write := proc(self: Self, w: *mut Encoder) -> Result(Error) { return self.write_at*(w, self.at) };
+
+// `v`, which stays where it is until the message is sent.
+values_of := proc(T: type, v: *T) -> Values {
+    out := Values{ .signature = body_signature(T), .at = ""&.ptr, .write_at = write_fields(T) };
+    if T.size > 0 { out.at = ([*]u8).from(v) }
+    return out;
+};
+
+write_fields := proc(T: type) -> *proc(w: *mut Encoder, at: [*]u8) -> Result(Error) {
+    each := proc(w: *mut Encoder, at: [*]u8) -> Result(Error) {
+        if T.size > 0 {
+            v := (*T).from(at);
+            for f: in T.fields { try w.value(f.get(v*)) }
         }
         return .ok;
     };
-}
+    return each&;
+};
 
 // Writes a value that came once more, at the alignment it has here: the
 // type at the start of `signature`; how many letters that has.

@@ -42,6 +42,18 @@ as one and `dbus.Fields(Options)` reads one.
 - **Shown by**: `test_fields`, and `examples/playing.nox` against a player
   that sends a wrong album.
 
+## Types cost a program little
+
+- **The mistake elsewhere**: a library made of generic code is in the program
+  once for each type it is used with. This one was too, at first: sending took
+  4 KB for every kind of call, and media's programs grew by 68 KB.
+- **Here**: how a call's values are written is the only part made for their
+  type; checking the names, the header and sending are there once
+  (`encode.Values`). What an object says of itself when others ask, the
+  introspection data, is a text made while the program is built. media's
+  programs grew by 38 KB, for a whole library in place of what media needed.
+- **Shown by**: `ls -l` of `nox build -O small examples/notify.nox`: 58 KB.
+
 ## A message is checked once, then read where it lies
 
 One pass goes over all of a message (lengths, texts, signatures, how deep
@@ -51,8 +63,9 @@ arrays and numbers point into the message.
 
 - **The mistakes elsewhere**: checks in between the reading are easily
   forgotten in one place (CVE-2022-42010, 42011 and 42012 in libdbus:
-  brackets in a signature, the length of an array, the other byte order). media's old reader ended the connection when
-  one message with the big end first came.
+  brackets in a signature, the length of an array, the other byte order).
+  media's old reader ended the connection when one message with the big end
+  first came.
 - **Here**: a message that is damaged is dropped, its caller told, and the
   connection goes on. Sizes are held against their limits before there is
   memory for them.

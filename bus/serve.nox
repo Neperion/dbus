@@ -256,7 +256,7 @@ Asked.at := proc(this: *mut Self, path: *str, I: type, properties: I.Properties)
     }
     this*.object = true;
     if this*.what == .introspect {
-        try describe_interface(this*.bus*.xml mut&, this*.bus*.a, I);
+        try this*.bus*.xml mut&.extend(this*.bus*.a, description(I));
         return .{ .ok = null };
     }
     // (an interface may be left out)
@@ -313,8 +313,7 @@ wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
                 if this*.what == .method and this*.name.eq(v.name&) {
                     args := this*.m.read(V.takes);
                     if args == .err {
-                        this*.open = false;
-                        try this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{v.name} takes ({types.body_signature(V.takes)}), not ({this*.m*.signature})"));
+                        try takes_others(this, types.body_signature(V.takes));
                         return .{ .ok = null };
                     }
                     this*.given = true;
@@ -331,8 +330,7 @@ wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
                     came := this*.value? orelse return .{ .ok = null };
                     value := came.as(V.changes);
                     if value == .err {
-                        this*.open = false;
-                        try this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{v.name} is of type {types.signature_of(V.changes)}, not {came.signature}"));
+                        try is_other(this, types.signature_of(V.changes), came.signature);
                         return .{ .ok = null };
                     }
                     this*.given = true;
@@ -344,6 +342,17 @@ wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
         }
     }
     return .{ .ok = null };
+};
+
+// The answers to a call with the wrong values, or a property's wrong value.
+takes_others := proc(this: *mut Asked, takes: *str) -> Result(Error) {
+    this*.open = false;
+    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} takes ({takes}), not ({this*.m*.signature})"));
+};
+
+is_other := proc(this: *mut Asked, is: *str, came: *str) -> Result(Error) {
+    this*.open = false;
+    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} is of type {is}, not {came}"));
 };
 
 // A text to answer with, kept until the next call.
@@ -452,19 +461,48 @@ add := proc(out: *mut Xml, a: Allocator, before: *str, name: *str, after: *str) 
     return .ok;
 };
 
-// What the interface `I` has, from its types.
-describe_interface := proc(out: *mut Xml, a: Allocator, I: type) -> Result(Error) {
-    try add(out, a, "  <interface name=\""&, I.name_text(), "\">\n"&);
+// What the interface `I` has, as others ask for it: made from its types
+// while the program is built, so that it is one text there and no code.
+description := proc(I: type) -> *str {
+    static text: [description_length(I)]u8 = described(I);
+    return (*str).from_unchecked(text&[..]);
+};
+
+described := proc(I: type) -> [description_length(I)]u8 {
+    out: [description_length(I)]u8 = undefined;
+    page := Page{ .into = out mut&[..] };
+    describe_interface(page mut&, I);
+    return out;
+};
+
+description_length := proc(I: type) -> usize {
+    page := Page{ };
+    describe_interface(page mut&, I);
+    return page.len;
+};
+
+// A text put together, or (without `into`) only how long it is.
+Page := struct { into: ?*mut []u8 = null, len: usize = 0 };
+
+Page.add := proc(this: *mut Self, texts: *[]*str) {
+    for text: in texts {
+        if this*.into? => into: { std.mem.copy(into[this*.len..this*.len + text*.len], text*) }
+        this*.len += text*.len;
+    }
+};
+
+describe_interface := proc(out: *mut Page, I: type) {
+    out.add(["  <interface name=\""&, I.name_text(), "\">\n"&]&);
     if I.Asks != () {
         for v: in I.Asks.variants {
             V := v.value_type;
             if V.has.decl("takes") {
-                try add(out, a, "    <method name=\""&, v.name&, "\">\n"&);
-                try describe_values(out, a, V.takes, " direction=\"in\""&);
-                try describe_values(out, a, V.gives, " direction=\"out\""&);
-                try out.extend(a, "    </method>\n"&);
+                out.add(["    <method name=\""&, v.name&, "\">\n"&]&);
+                describe_values(out, V.takes, " direction=\"in\""&);
+                describe_values(out, V.gives, " direction=\"out\""&);
+                out.add(["    </method>\n"&]&);
             } else if I.Properties == () or !I.Properties.has.field(v.name) {
-                try describe_property(out, a, V.changes, v.name&, "write"&);
+                describe_property(out, V.changes, v.name&, "write"&);
             }
         }
     }
@@ -477,39 +515,35 @@ describe_interface := proc(out: *mut Xml, a: Allocator, I: type) -> Result(Error
                 }
             }
             if f.value_type.is.optional() {
-                try describe_property(out, a, f.value_type.child, f.name&, may);
+                describe_property(out, f.value_type.child, f.name&, may);
             } else {
-                try describe_property(out, a, f.value_type, f.name&, may);
+                describe_property(out, f.value_type, f.name&, may);
             }
         }
     }
     if I.Signals != () {
         for s: in I.Signals.variants {
-            try add(out, a, "    <signal name=\""&, s.name&, "\">\n"&);
-            try describe_values(out, a, s.value_type, ""&);
-            try out.extend(a, "    </signal>\n"&);
+            out.add(["    <signal name=\""&, s.name&, "\">\n"&]&);
+            describe_values(out, s.value_type, ""&);
+            out.add(["    </signal>\n"&]&);
         }
     }
-    try out.extend(a, "  </interface>\n"&);
-    return .ok;
+    out.add(["  </interface>\n"&]&);
 };
 
-describe_property := proc(out: *mut Xml, a: Allocator, T: type, name: *str, may: *str) -> Result(Error) {
-    try add(out, a, "    <property name=\""&, name, "\" type=\""&);
-    try add(out, a, types.signature_of(T), "\" access=\""&, may);
-    try out.extend(a, "\"/>\n"&);
-    return .ok;
+describe_property := proc(out: *mut Page, T: type, name: *str, may: *str) {
+    signature := types.spelled(T);
+    out.add(["    <property name=\""&, name, "\" type=\""&, (*str).from_unchecked(signature&[..]), "\" access=\""&, may, "\"/>\n"&]&);
 };
 
 // The values of a call, an answer or a signal; those of a struct have names.
-describe_values := proc(out: *mut Xml, a: Allocator, T: type, direction: *str) -> Result(Error) {
+describe_values := proc(out: *mut Page, T: type, direction: *str) {
     if T != () {
         for f: in T.fields {
-            try out.extend(a, "      <arg"&);
-            if T.is.struct() { try add(out, a, " name=\""&, f.name&, "\""&) }
-            try add(out, a, " type=\""&, types.signature_of(f.value_type), "\""&);
-            try add(out, a, direction, "/>\n"&, ""&);
+            out.add(["      <arg"&]&);
+            if T.is.struct() { out.add([" name=\""&, f.name&, "\""&]&) }
+            signature := types.spelled(f.value_type);
+            out.add([" type=\""&, (*str).from_unchecked(signature&[..]), "\""&, direction, "/>\n"&]&);
         }
     }
-    return .ok;
 };

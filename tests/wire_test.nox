@@ -30,7 +30,7 @@ with T: type {
     write := proc(into: *mut Written, values: T) -> Result(dbus.Error) {
         into*.bytes mut&.clear();
         w := encode.Encoder{ .a = allocator, .out = into*.bytes mut&, .files = into*.files mut& };
-        return w mut&.body(values);
+        return encode.values_of(T, values&).write(w mut&);
     };
 }
 
@@ -232,6 +232,7 @@ test_names := proc() -> Result(Error) {
 
 test_no_memory := proc() -> Result(Error) {
     // running out of memory anywhere is an error, and leaves nothing behind
+    values := ("text"&, [f64.from(1.5), 2.5], types.fields(.{ .a = "a longer text than there is room for at first"&, .b = u64.max }));
     for after: in 0..100 {
         failing := std.heap.FailingAllocator.new(allocator, after);
         a := failing mut&.allocator();
@@ -240,7 +241,7 @@ test_no_memory := proc() -> Result(Error) {
         files: Handles = .{ };
         defer files mut&.drop(a);
         w := encode.Encoder{ .a = a, .out = out mut&, .files = files mut& };
-        if w mut&.body(("text"&, [f64.from(1.5), 2.5], types.fields(.{ .a = "a longer text than there is room for at first"&, .b = u64.max }))) == .ok { return expect(after > 0) }
+        if encode.values_of(values.type, values&).write(w mut&) == .ok { return expect(after > 0) }
     }
     return expect(false);
 };

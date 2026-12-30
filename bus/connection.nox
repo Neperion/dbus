@@ -291,37 +291,61 @@ written := proc(this: *mut Bus, r: Result(os.Error)) -> Result(Error) {
     return .ok;
 };
 
-with T: type {
-    // Sends a message with the values `values`; its number is `m*.serial`.
-    post := proc(this: *mut Bus, m: *mut Outgoing, values: T) -> Result(Error) {
-        if !this*.open { return .closed }
-        if m*.to.len > 0 and !types.name_ok(m*.to) or m*.interface.len > 0 and !types.interface_ok(m*.interface) { return .bad_name }
-        if m*.member.len > 0 and !types.member_ok(m*.member) or m*.error.len > 0 and !types.interface_ok(m*.error) { return .bad_name }
-        this*.serial = after(this*.serial);
-        m*.serial = this*.serial;
-        this*.out mut&.clear();
-        this*.out_files mut&.clear();
-        w := encode.Encoder{ .a = this*.a, .out = this*.out mut&, .files = this*.out_files mut& };
-        try message.write_message(w mut&, m, values);
-        bytes: *[]u8 = this*.out.elems;
-        files := this*.out_files.elems;
-        if files.len > 0 {
-            if !this*.hands_files { return .no_files }
-            if files.len > unix.max_fds { return .too_long }
-            switch this*.socket.send(this*.stream, bytes, files) {
-                .ok => n: do { bytes = bytes[n..] }
-                .err => e: do { return written(this, .{ .err = e }) }
-            }
+// Sends a message with the values `values`; its number is `m*.serial`.
+post := proc(this: *mut Bus, m: *mut Outgoing, values: encode.Values) -> Result(Error) {
+    if !this*.open { return .closed }
+    if m*.to.len > 0 and !types.name_ok(m*.to) or m*.interface.len > 0 and !types.interface_ok(m*.interface) { return .bad_name }
+    if m*.member.len > 0 and !types.member_ok(m*.member) or m*.error.len > 0 and !types.interface_ok(m*.error) { return .bad_name }
+    this*.serial = after(this*.serial);
+    m*.serial = this*.serial;
+    this*.out mut&.clear();
+    this*.out_files mut&.clear();
+    w := encode.Encoder{ .a = this*.a, .out = this*.out mut&, .files = this*.out_files mut& };
+    try message.write_message(w mut&, m, values);
+    bytes: *[]u8 = this*.out.elems;
+    files := this*.out_files.elems;
+    if files.len > 0 {
+        if !this*.hands_files { return .no_files }
+        if files.len > unix.max_fds { return .too_long }
+        switch this*.socket.send(this*.stream, bytes, files) {
+            .ok => n: do { bytes = bytes[n..] }
+            .err => e: do { return written(this, .{ .err = e }) }
         }
-        r := written(this, this*.socket.write_all(this*.stream, bytes));
-        // (a picture sent once needn't stay in memory)
-        if this*.out.elems.len > KEEP {
-            this*.out mut&.drop(this*.a);
-            this*.out = .{ };
-        }
-        return r;
-    };
+    }
+    r := written(this, this*.socket.write_all(this*.stream, bytes));
+    // (a picture sent once needn't stay in memory)
+    if this*.out.elems.len > KEEP {
+        this*.out mut&.drop(this*.a);
+        this*.out = .{ };
+    }
+    return r;
+};
 
+send_call := proc(this: *mut Bus, to: Object, method: *str, values: encode.Values, options: CallOptions, no_answer: bool) -> Result(Error, u32) {
+    if !types.path_ok(to.path) { return .bad_path }
+    if to.name.len == 0 or method.len == 0 { return .bad_name }
+    flags: u8 = 0;
+    if no_answer { flags |= message.NO_REPLY }
+    if !options.start { flags |= message.NO_START }
+    if options.interactive { flags |= message.MAY_ASK }
+    m := Outgoing{ .kind = .call, .flags = flags, .serial = 0, .to = to.name, .path = to.path, .interface = to.interface, .member = method };
+    try post(this, m mut&, values);
+    return m.serial;
+};
+
+send_signal := proc(this: *mut Bus, path: *str, interface: *str, member: *str, values: encode.Values) -> Result(Error) {
+    if !types.path_ok(path) { return .bad_path }
+    if interface.len == 0 or member.len == 0 { return .bad_name }
+    m := Outgoing{ .kind = .signal, .flags = message.NO_REPLY, .serial = 0, .path = path, .interface = interface, .member = member };
+    return post(this, m mut&, values);
+};
+
+send_reply := proc(this: *mut Bus, caller: *str, serial: u32, values: encode.Values) -> Result(Error) {
+    m := Outgoing{ .kind = .reply, .flags = message.NO_REPLY, .serial = 0, .reply_to = serial, .to = caller };
+    return post(this, m mut&, values);
+};
+
+with T: type {
     // Calls a method and waits for its answer:
     //
     //   answer := try bus mut&.call(LOGIN, "GetSession"&, (id,), .{ });
@@ -335,41 +359,26 @@ with T: type {
     // better with `ask`, which doesn't wait.
     Bus.call := proc(this: *mut Self, to: Object, method: *str, values: T, options: CallOptions) -> Result(Error, Message) {
         until := end_after(this, options.ns);
-        serial := try send_call(this, to, method, values, options, false);
+        serial := try send_call(this, to, method, encode.values_of(T, values&), options, false);
         return wait_answer(this, serial, until);
     };
 
     // Calls a method without waiting: the answer comes from `next`, and
     // `m&.answers(serial)` tells that it is this one's.
     Bus.ask := proc(this: *mut Self, to: Object, method: *str, values: T, options: CallOptions) -> Result(Error, u32) {
-        return send_call(this, to, method, values, options, false);
+        return send_call(this, to, method, encode.values_of(T, values&), options, false);
     };
 
     // Calls a method whose answer nobody needs, not even an error.
     Bus.tell := proc(this: *mut Self, to: Object, method: *str, values: T) -> Result(Error) {
-        _ = try send_call(this, to, method, values, .{ }, true);
+        _ = try send_call(this, to, method, encode.values_of(T, values&), .{ }, true);
         return .ok;
-    };
-
-    send_call := proc(this: *mut Bus, to: Object, method: *str, values: T, options: CallOptions, no_answer: bool) -> Result(Error, u32) {
-        if !types.path_ok(to.path) { return .bad_path }
-        if to.name.len == 0 or method.len == 0 { return .bad_name }
-        flags: u8 = 0;
-        if no_answer { flags |= message.NO_REPLY }
-        if !options.start { flags |= message.NO_START }
-        if options.interactive { flags |= message.MAY_ASK }
-        m := Outgoing{ .kind = .call, .flags = flags, .serial = 0, .to = to.name, .path = to.path, .interface = to.interface, .member = method };
-        try post(this, m mut&, values);
-        return m.serial;
     };
 
     // Tells everybody who listens that something happened: the signal
     // `member` of `interface`, from the object at `path`.
     Bus.emit := proc(this: *mut Self, path: *str, interface: *str, member: *str, values: T) -> Result(Error) {
-        if !types.path_ok(path) { return .bad_path }
-        if interface.len == 0 or member.len == 0 { return .bad_name }
-        m := Outgoing{ .kind = .signal, .flags = message.NO_REPLY, .serial = 0, .path = path, .interface = interface, .member = member };
-        return post(this, m mut&, values);
+        return send_signal(this, path, interface, member, encode.values_of(T, values&));
     };
 
     // Answers `m`, a call of somebody else's, with what the method gives.
@@ -380,8 +389,7 @@ with T: type {
     };
 
     reply_to := proc(this: *mut Bus, caller: *str, serial: u32, values: T) -> Result(Error) {
-        m := Outgoing{ .kind = .reply, .flags = message.NO_REPLY, .serial = 0, .reply_to = serial, .to = caller };
-        return post(this, m mut&, values);
+        return send_reply(this, caller, serial, encode.values_of(T, values&));
     };
 
     // Changes a property: `Set` of the object's properties.
@@ -407,7 +415,8 @@ Bus.refuse := proc(this: *mut Self, m: *Message, name: *str, why: *str) -> Resul
 refuse_to := proc(this: *mut Bus, caller: *str, serial: u32, name: *str, why: *str) -> Result(Error) {
     if name.len == 0 { return .bad_name }
     m := Outgoing{ .kind = .refusal, .flags = message.NO_REPLY, .serial = 0, .reply_to = serial, .to = caller, .error = name };
-    return post(this, m mut&, (why,));
+    reason := (why,);
+    return post(this, m mut&, encode.values_of((*str,), reason&));
 };
 
 // ------------------------------------------------------------ in

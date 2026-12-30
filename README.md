@@ -211,7 +211,7 @@ libdbus is the reference one, 1.14.
 
 Nearly all of that is the bus passing messages on: writing that signal takes
 0.33 µs of it, checking and reading it 0.54 µs. A program that shows a
-notification is 60 KB (`-O small`), needs no library beside it, not
+notification is 58 KB (`-O small`), needs no library beside it, not
 even the C library, and takes one allocation for each message that comes.
 
 ## Limits

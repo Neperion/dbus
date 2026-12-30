@@ -197,38 +197,37 @@ Outgoing := struct {
     error: *str = ""&,
 };
 
-with T: type {
-    // Writes a whole message at the start of `w`.
-    write_message := proc(w: *mut encode.Encoder, m: *Outgoing, values: T) -> Result(Error) {
-        kind: u8 = 1;
-        switch m*.kind {
-            .call do { }
-            .reply do { kind = 2 }
-            .refusal do { kind = 3 }
-            .signal do { kind = 4 }
-        }
-        try w.bytes(['l', kind, m*.flags, 1]&);
-        try w.number(u32.from(0));              // how long its values are, below
-        try w.number(m*.serial);
-        fields := try w.begin(8);
-        if m*.path.len > 0 { try w.field(PATH, types.Path{ m*.path }) }
-        if m*.interface.len > 0 { try w.field(INTERFACE, m*.interface) }
-        if m*.member.len > 0 { try w.field(MEMBER, m*.member) }
-        if m*.error.len > 0 { try w.field(ERROR, m*.error) }
-        if m*.reply_to != 0 { try w.field(REPLY_TO, m*.reply_to) }
-        if m*.to.len > 0 { try w.field(TO, m*.to) }
-        signature := types.body_signature(T);
-        if signature.len > 0 { try w.field(SIGNATURE, types.Signature{ signature }) }
-        try w.end(fields);
-        try w.step_to(8);
-        start := w*.out*.elems.len;
-        try w.body(values);
-        whole := w*.out*.elems;
-        if whole.len > LONGEST - 8 { return .too_long }
-        u32.from(whole.len - start).write(whole[4..8], .little);
-        return count_files(w) if w*.files*.elems.len > 0 else .ok;
-    };
+// Writes a whole message at the start of `w`.
+write_message := proc(w: *mut encode.Encoder, m: *Outgoing, values: encode.Values) -> Result(Error) {
+    kind: u8 = 1;
+    switch m*.kind {
+        .call do { }
+        .reply do { kind = 2 }
+        .refusal do { kind = 3 }
+        .signal do { kind = 4 }
+    }
+    try w.bytes(['l', kind, m*.flags, 1]&);
+    try w.number(u32.from(0));              // how long its values are, below
+    try w.number(m*.serial);
+    fields := try w.begin(8);
+    if m*.path.len > 0 { try w.field(PATH, types.Path{ m*.path }) }
+    if m*.interface.len > 0 { try w.field(INTERFACE, m*.interface) }
+    if m*.member.len > 0 { try w.field(MEMBER, m*.member) }
+    if m*.error.len > 0 { try w.field(ERROR, m*.error) }
+    if m*.reply_to != 0 { try w.field(REPLY_TO, m*.reply_to) }
+    if m*.to.len > 0 { try w.field(TO, m*.to) }
+    if values.signature.len > 0 { try w.field(SIGNATURE, types.Signature{ values.signature }) }
+    try w.end(fields);
+    try w.step_to(8);
+    start := w*.out*.elems.len;
+    try values.write(w);
+    whole := w*.out*.elems;
+    if whole.len > LONGEST - 8 { return .too_long }
+    u32.from(whole.len - start).write(whole[4..8], .little);
+    return count_files(w) if w*.files*.elems.len > 0 else .ok;
+};
 
+with T: type {
     // One of a header's fields: its number and a variant.
     encode.Encoder.field := proc(this: *mut Self, number: u8, v: T) -> Result(Error) {
         try this.step_to(8);

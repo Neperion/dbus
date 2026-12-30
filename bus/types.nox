@@ -37,6 +37,7 @@ export {
     shape_of,
     unfit,
     signature_of,
+    spelled,
     body_signature,
     align_of,
     path_ok,
@@ -193,6 +194,7 @@ body_signature := proc(T: type) -> *str {
     }
 };
 
+// Its letters, for what is made while the program is built.
 spelled := proc(T: type) -> [length(T)]u8 {
     out: [length(T)]u8 = undefined;
     _ = spell(T, out mut&[..]);
