@@ -197,31 +197,6 @@ Outgoing := struct {
     error: *str = ""&,
 };
 
-// Whether a `T` may have open files in it, so that a message with one says
-// how many.
-has_files := proc(T: type) -> compl bool {
-    switch types.shape_of(T) {
-        types.FILE do { return true }
-        types.SLICE do { return has_files(T.child.child) }
-        types.ARRAY do { return has_files(T.child) }
-        types.EACH do { return has_files(T.each_of) }
-        types.VARIANT do { return has_files(T.variant_of) }
-        types.FIELDS do { return has_files(T.fields_of) }
-        types.ENTRY, types.RECORD do {
-            for f: in T.fields {
-                if has_files(f.value_type) { return true }
-            }
-        }
-        types.CHOICE do {
-            for w: in T.variants {
-                if w.value_type != Any and has_files(w.value_type) { return true }
-            }
-        }
-        else { }
-    }
-    return false;
-};
-
 with T: type {
     // Writes a whole message at the start of `w`.
     write_message := proc(w: *mut encode.Encoder, m: *Outgoing, values: T) -> Result(Error) {
@@ -236,7 +211,6 @@ with T: type {
         try w.number(u32.from(0));              // how long its values are, below
         try w.number(m*.serial);
         fields := try w.begin(8);
-        if T != () and has_files(T) { try w.field(FILES, u32.from(0)) }       // (the first, at a known place)
         if m*.path.len > 0 { try w.field(PATH, types.Path{ m*.path }) }
         if m*.interface.len > 0 { try w.field(INTERFACE, m*.interface) }
         if m*.member.len > 0 { try w.field(MEMBER, m*.member) }
@@ -250,12 +224,9 @@ with T: type {
         start := w*.out*.elems.len;
         try w.body(values);
         whole := w*.out*.elems;
-        if whole.len > LONGEST { return .too_long }
+        if whole.len > LONGEST - 8 { return .too_long }
         u32.from(whole.len - start).write(whole[4..8], .little);
-        if T != () and has_files(T) {
-            u32.from(w*.files*.elems.len).write(whole[FILES_AT..FILES_AT + 4], .little);
-        }
-        return .ok;
+        return count_files(w) if w*.files*.elems.len > 0 else .ok;
     };
 
     // One of a header's fields: its number and a variant.
@@ -267,4 +238,21 @@ with T: type {
     };
 }
 
-FILES_AT: usize = 20;           // after the header, the field's number and its signature
+// Puts how many files go with the message in front of its header's other
+// fields: known once its values are written, as a `dbus.Any` that is sent
+// on can have some too. A field with a number takes 8 bytes, so all that
+// follows stays at a multiple of 8.
+count_files := proc(w: *mut encode.Encoder) -> Result(Error) {
+    out := w*.out;
+    try out.append_n(w*.a, 0, 8);
+    all := out*.elems;
+    at := all.len;
+    while at > checking.HEADER + 8 {
+        at -= 1;
+        all[at]* = all[at - 8]*;
+    }
+    std.mem.copy(all[checking.HEADER..checking.HEADER + 4], [FILES, 1, 'u', 0]&);
+    u32.from(w*.files*.elems.len).write(all[checking.HEADER + 4..checking.HEADER + 8], .little);
+    (u32.read(all[12..16], .little) + 8).write(all[12..16], .little);
+    return .ok;
+};

@@ -170,7 +170,7 @@ whole_number := proc(T: type) -> compl bool { return number_letter(T) != 0 and T
 
 // The error for a type that D-Bus has nothing for.
 unfit := proc(T: type) {
-    require(false, f"D-Bus has no type for {T.name}");
+    require(false, "D-Bus has no type for this T (the notes say which, and where it is from)");
 };
 
 // ------------------------------------------------------------ signatures

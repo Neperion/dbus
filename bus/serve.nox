@@ -45,7 +45,13 @@ with name: compl str, Asks: type, Properties: type, Signals: type {
     // `path`: `Counter.emit(bus mut&, PATH&, .{ .Full = .{ .total = 9 } })`.
     Interface(name, Asks, Properties, Signals).emit := proc(bus: *mut Bus, path: *str, signal: Signals) -> Result(Error) {
         for s: in Signals.variants {
-            if s.active(signal) { return bus.emit(path, name&, s.name&, s.get(signal)) }
+            if s.active(signal) {
+                if s.value_type == () {
+                    return bus.emit(path, name&, s.name&, ());
+                } else {
+                    return bus.emit(path, name&, s.name&, s.get(signal));
+                }
+            }
         }
         return .ok;
     };

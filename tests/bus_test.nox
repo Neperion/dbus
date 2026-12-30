@@ -324,6 +324,11 @@ test_files := proc() -> Result(Failure) {
         m := (try to mut&.next(SECOND))?;
         (_:, first:, second:) = try m&.read((*str, dbus.Fd, dbus.Any));
         try expect((try second.as(dbus.Fd)).handle != first.handle);
+        // a value is sent on with the file in it
+        try to mut&.tell(.{ bus.name, "/"&, "org.example.A"& }, "Back"&, (second,));
+        back := (try bus mut&.next(SECOND))?;
+        try expect((try back&.read((dbus.Any,))).0.as(dbus.Fd) == .ok);
+        back mut&.drop();
         // one is taken, the other goes with the message
         mine := unix.Connection{ .socket = usize.from(m mut&.take(first)) };
         m mut&.drop();
@@ -350,7 +355,7 @@ Counter := dbus.Interface("org.example.Counter", union {
     Forgets: dbus.Method((), ()),
     Step: dbus.Change(u32),
     Secret: dbus.Change(*str),
-}, struct { Count: u32, Step: u32, Title: ?*str }, union { Full: struct { total: u32 } });
+}, struct { Count: u32, Step: u32, Title: ?*str }, union { Full: struct { total: u32 }, Rang: });
 
 Program := struct { count: u32 = 0, step: u32 = 1, later: ?dbus.Later((*str,)) = null, secret: usize = 0 };
 
@@ -369,6 +374,7 @@ Program.serve := proc(this: *mut Self, bus: *mut Bus) -> Result(dbus.Error) {
                         try add.reply(.{ .total = this*.count });
                         try Counter.changed(bus, "/org/example/Counter"&, .{ .Count = this*.count });
                         if this*.count > 50 { try Counter.emit(bus, "/org/example/Counter"&, .{ .Full = .{ .total = this*.count } }) }
+                        if this*.count > 50 { try Counter.emit(bus, "/org/example/Counter"&, .Rang) }
                     }
                 }
                 .Slow => slow: do { this*.later = slow.later() }
@@ -416,6 +422,9 @@ test_objects := proc() -> Result(Failure) {
     m mut&.drop();
     m = (try bus mut&.next(SECOND))?;
     try expect(m&.is_signal(it.interface, "Full"&) and (try m&.read((u32,))).0 == 60);
+    m mut&.drop();
+    m = (try bus mut&.next(SECOND))?;
+    try expect(m&.is_signal(it.interface, "Rang"&) and m.signature.len == 0);
     m mut&.drop();
 
     // what is wrong gets the error for it
