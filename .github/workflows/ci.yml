@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "20 4 * * 1"      # the fuzz tests for longer, each Monday
 
+concurrency:
+  # a new push to a pull request stops the checks of the one before it
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
