@@ -161,7 +161,9 @@ There is nothing to register: for each call the program says which objects
 it has right now, and their properties as they are. `at` answers questions
 for properties, checks what a method is given and gives the call as a value;
 `done` answers everything else, with an error that says what is missing, or
-with the introspection data that `busctl introspect` and D-Spy show.
+with the introspection data that `busctl introspect` and D-Spy show. When
+its properties take long to find out, ask `asked mut&.wants(path, Counter)`
+before.
 
 An object's program can say `wish.refuse("org.example.Error.Full"&, "why"&)`
 instead, or `wish.later()` for an answer that takes a while.

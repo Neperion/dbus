@@ -137,8 +137,9 @@ signals. For each call the program says which objects it has.
   each time, with the program's data as it is, so nothing can be stale. The
   call comes as one variant of a union, so the compiler says which one isn't
   handled. Introspection comes from the types.
-- **The cost** is a comparison of paths for each object a program has, and
-  `asked.wants(path)` for those with properties that are slow to find out.
+- **The cost** is a comparison of paths for each object a program has.
+  `asked.wants(path, Counter)` tells beforehand whether the call is for one,
+  so that its properties are found out only then.
 - **Shown by**: `test_objects`, `test_introspection`, and by hand with
   `busctl`, `gdbus` and `dbus-send`.
 

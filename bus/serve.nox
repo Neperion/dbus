@@ -230,10 +230,15 @@ Bus.asked := proc(this: *mut Self, m: *Message) -> Asked {
     return out;
 };
 
-// Whether it is about the object at `path`, or one below it: what takes long
-// to find out about an object needn't be found out otherwise.
-Asked.wants := proc(this: *Self, path: *str) -> bool {
-    return this*.open and (path.eq(this*.m*.path) or this*.what == .introspect and below(this*.m*.path, path) != null);
+// Whether it is for the object at `path` and its interface `I`: when it
+// isn't, `at` needn't be asked, nor the properties found out for it. (What
+// an object has is to be said to those who look around, too.)
+Asked.wants := proc(this: *mut Self, path: *str, I: type) -> bool {
+    if !this*.open or this*.given { return false }
+    here := path.eq(this*.m*.path);
+    if here { this*.object = true }
+    if this*.what == .introspect { return here or below(this*.m*.path, path) != null }
+    return here and this*.what != .other and (this*.interface.len == 0 or this*.interface.eq(I.name_text()));
 };
 
 // The way from `path` on to `other`; null when that isn't below it.
@@ -247,40 +252,65 @@ below := proc(path: *str, other: *str) -> ?*str {
 // `dbus.Interface`), and what its properties are just now. Gives the call if
 // it is for that: a method, or a property to be changed.
 Asked.at := proc(this: *mut Self, path: *str, I: type, properties: I.Properties) -> Result(Error, ?I.Asks) {
-    if !this*.open or this*.given { return .{ .ok = null } }
-    if !path.eq(this*.m*.path) {
-        if this*.what == .introspect {
-            if below(this*.m*.path, path)? => way: { try has_below(this, way) }
+    switch try part_of(this, path, I.name_text(), description(I)) {
+        .none do { }
+        .property do { try give_property(this, I.Properties, properties) }
+        .properties do {
+            this*.open = false;
+            if I.Properties == () {
+                try this*.bus.reply(this*.m, (types.fields(NoFields{ }),));
+            } else {
+                try this*.bus.reply(this*.m, (types.fields(properties),));
+            }
         }
-        return .{ .ok = null };
-    }
-    this*.object = true;
-    if this*.what == .introspect {
-        try this*.bus*.xml mut&.extend(this*.bus*.a, description(I));
-        return .{ .ok = null };
-    }
-    // (an interface may be left out)
-    if this*.what == .other or this*.interface.len > 0 and !this*.interface.eq(I.name_text()) { return .{ .ok = null } }
-    this*.knows = true;
-    if this*.what == .get { try give_property(this, I.Properties, properties) }
-    if this*.what == .get_all and this*.interface.len > 0 {
-        this*.open = false;
-        if I.Properties == () {
-            try this*.bus.reply(this*.m, (types.fields(NoFields{ }),));
-        } else {
-            try this*.bus.reply(this*.m, (types.fields(properties),));
+        .change do {
+            if I.Properties != () {
+                for f: in I.Properties.fields { note_fixed(this, f.name&) }
+            }
+            return wish_of(this, I.Asks);
         }
+        .call do { return wish_of(this, I.Asks) }
     }
-    if this*.what == .set and I.Properties != () {
-        for f: in I.Properties.fields {
-            if this*.name.eq(f.name&) { this*.fixed = true }
-        }
-    }
-    if this*.what == .method or this*.what == .set { return wish_of(this, I.Asks) }
     return .{ .ok = null };
 };
 
 NoFields := struct { };
+
+// What a call wants of the interface it is held against.
+Part := union { none:, property:, properties:, change:, call: };
+
+// (All that `at` does for any interface: a program has it once.)
+part_of := proc(this: *mut Asked, path: *str, name: *str, says: *str) -> Result(Error, Part) {
+    if !this*.open or this*.given { return .{ .ok = .none } }
+    if !path.eq(this*.m*.path) {
+        if this*.what == .introspect {
+            if below(this*.m*.path, path)? => way: { try has_below(this, way) }
+        }
+        return .{ .ok = .none };
+    }
+    this*.object = true;
+    // (an interface may be left out)
+    ours := this*.interface.len == 0 or this*.interface.eq(name);
+    switch this*.what {
+        .introspect do {
+            try this*.bus*.xml mut&.extend(this*.bus*.a, says);
+            return .{ .ok = .none };
+        }
+        .other do { return .{ .ok = .none } }
+        .get_all do {
+            this*.knows = this*.knows or ours;
+            return .{ .ok = .properties if ours and this*.interface.len > 0 else .none };
+        }
+        else { }
+    }
+    if !ours { return .{ .ok = .none } }
+    this*.knows = true;
+    return .{ .ok = .property if this*.what == .get else .change if this*.what == .set else .call };
+};
+
+note_fixed := proc(this: *mut Asked, name: *str) {
+    if this*.name.eq(name) { this*.fixed = true }
+};
 
 // Answers with the property asked for.
 give_property := proc(this: *mut Asked, P: type, properties: P) -> Result(Error) {
@@ -304,38 +334,30 @@ give_property := proc(this: *mut Asked, P: type, properties: P) -> Result(Error)
 
 // The call as one of the union's variants.
 wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
-    call := Call{ .bus = this*.bus, .caller = this*.m*.sender, .serial = this*.m*.serial, .waits = this*.m*.wants_reply, .open = this*.open mut& };
     if Asks != () {
         for v: in Asks.variants {
             V := v.value_type;
             require(V.has.decl("takes") or V.has.decl("changes"), f"`{v.name}` needs to be a dbus.Method(what it takes, what it gives) or a dbus.Change(the property's type)");
             if V.has.decl("takes") {
-                if this*.what == .method and this*.name.eq(v.name&) {
-                    args := this*.m.read(V.takes);
-                    if args == .err {
-                        try takes_others(this, types.body_signature(V.takes));
-                        return .{ .ok = null };
-                    }
-                    this*.given = true;
+                if try is_call(this, v.name&, types.body_signature(V.takes)) {
                     out: Asks = undefined;
                     if V.takes == () {
-                        v.set(out mut&, .{ .args = (), .call = call });
+                        v.set(out mut&, .{ .args = (), .call = taken(this) });
                     } else {
-                        v.set(out mut&, .{ .args = args.ok, .call = call });
+                        at: usize = 0;
+                        v.set(out mut&, .{ .args = decode.in_a_row(V.takes, this*.m*.values, at mut&), .call = taken(this) });
                     }
                     return .{ .ok = out };
                 }
             } else {
-                if this*.what == .set and this*.name.eq(v.name&) {
-                    came := this*.value? orelse return .{ .ok = null };
-                    value := came.as(V.changes);
+                if is_change(this, v.name&) {
+                    value := this*.value?.as(V.changes);
                     if value == .err {
-                        try is_other(this, types.signature_of(V.changes), came.signature);
+                        try is_other(this, types.signature_of(V.changes));
                         return .{ .ok = null };
                     }
-                    this*.given = true;
                     out: Asks = undefined;
-                    v.set(out mut&, .{ .value = value.ok, .call = call });
+                    v.set(out mut&, .{ .value = value.ok, .call = taken(this) });
                     return .{ .ok = out };
                 }
             }
@@ -344,15 +366,29 @@ wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
     return .{ .ok = null };
 };
 
-// The answers to a call with the wrong values, or a property's wrong value.
-takes_others := proc(this: *mut Asked, takes: *str) -> Result(Error) {
+// Whether it calls this method. With other values than it takes, the call
+// is answered here.
+is_call := proc(this: *mut Asked, name: *str, takes: *str) -> Result(Error, bool) {
+    if this*.what != .method or !this*.open or !this*.name.eq(name) { return false }
+    if this*.m*.signature.eq(takes) { return true }
     this*.open = false;
-    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} takes ({takes}), not ({this*.m*.signature})"));
+    try this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{name} takes ({takes}), not ({this*.m*.signature})"));
+    return false;
 };
 
-is_other := proc(this: *mut Asked, is: *str, came: *str) -> Result(Error) {
+is_change := proc(this: *Asked, name: *str) -> bool {
+    return this*.what == .set and this*.value != null and this*.name.eq(name);
+};
+
+is_other := proc(this: *mut Asked, is: *str) -> Result(Error) {
     this*.open = false;
-    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} is of type {is}, not {came}"));
+    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} is of type {is}, not {this*.value?.signature}"));
+};
+
+// The call, now the program's to answer.
+taken := proc(this: *mut Asked) -> Call {
+    this*.given = true;
+    return .{ .bus = this*.bus, .caller = this*.m*.sender, .serial = this*.m*.serial, .waits = this*.m*.wants_reply, .open = this*.open mut& };
 };
 
 // A text to answer with, kept until the next call.

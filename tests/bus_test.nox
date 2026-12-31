@@ -391,7 +391,7 @@ Program.serve := proc(this: *mut Self, bus: *mut Bus) -> Result(dbus.Error) {
                 }
             }
         }
-        _ = try asked mut&.at("/org/example/other/One"&, Plain, ());
+        if asked mut&.wants("/org/example/other/One"&, Plain) { _ = try asked mut&.at("/org/example/other/One"&, Plain, ()) }
         try asked mut&.done();
     }
     return .ok;
