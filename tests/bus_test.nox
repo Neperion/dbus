@@ -349,6 +349,42 @@ test_files := proc() -> Result(Failure) {
     return .ok;
 };
 
+// Signals with a file each that come during one call, as from logind after a
+// change of consoles: each is kept with its own file.
+test_files_in_signals := proc() -> Result(Failure) {
+    s := Stream.blocking();
+    nothing := try std.fs.File.open(s, "/dev/null"&, .{ });
+    defer nothing.close(s);
+    zeros := try std.fs.File.open(s, "/dev/zero"&, .{ });
+    defer zeros.close(s);
+    d := try Daemon.start();
+    defer d mut&.end();
+    from := try d&.connect();
+    defer from mut&.drop();
+    bus := try d&.connect();
+    defer bus mut&.drop();
+    _ = try bus mut&.listen(.{ .interface = NEWS& });
+    before := open_files();
+    for i: u32 in 0..100 {
+        try from mut&.emit("/a"&, NEWS&, "Device"&, (i, dbus.Fd{ (nothing if i % 2 == 0 else zeros).handle }));
+    }
+    done := try from mut&.call(BUS, "GetId"&, (), .{ });
+    done mut&.drop();
+    done = try bus mut&.call(BUS, "GetId"&, (), .{ });
+    done mut&.drop();
+    if builtin.target.os == .linux { try expect(open_files() == before + 100) }
+    for i: u32 in 0..100 {
+        m := (try bus mut&.next(0))?;
+        defer m mut&.drop();
+        (number:, file:) = try m&.read((u32, dbus.Fd));
+        byte: [1]u8 = undefined;
+        n := try std.fs.File{ .handle = file.handle }.read(s, byte mut&[..]);
+        try expect(number == i and n == i % 2);
+    }
+    try expect(try bus mut&.next(0) == null and open_files() == before);
+    return .ok;
+};
+
 // ------------------------------------------------------------ objects of our own
 
 Counter := dbus.Interface("org.example.Counter", union {
