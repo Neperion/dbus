@@ -1,0 +1,66 @@
+// A program others can call: a counter with two methods, two properties
+// (one of which others may set) and a signal.
+//
+//   nox run examples/counter.nox
+//
+// and in another terminal:
+//
+//   busctl --user introspect org.example.Counter /org/example/Counter
+//   busctl --user call org.example.Counter /org/example/Counter org.example.Counter Add u 5
+//   busctl --user set-property org.example.Counter /org/example/Counter org.example.Counter Step u 2
+std := import("std.nox");
+using std.prelude;
+dbus := import("../dbus.nox");
+
+Counter := dbus.Interface("org.example.Counter", union {
+    Add: dbus.Method(struct { times: u32 }, struct { total: u32 }),
+    Reset: dbus.Method((), ()),
+    Step: dbus.Change(u32),
+}, struct { Count: u32, Step: u32 }, union { Full: struct { total: u32 } });
+
+PATH := "/org/example/Counter";
+MOST: u32 = 100;
+
+main := proc() -> Result(dbus.Error) {
+    bus := try dbus.Bus.session(std.heap.allocator, std.Stream.blocking());
+    defer bus mut&.drop();
+    if try bus mut&.own("org.example.Counter"&, .{ }) != .ours {
+        println("another counter is running");
+        return .ok;
+    }
+    println("counting at org.example.Counter");
+
+    count: u32 = 0;
+    step: u32 = 1;
+    while (try bus mut&.next(null))? => m: {
+        defer m mut&.drop();
+        asked := bus mut&.asked(m&);
+        if (try asked mut&.at(PATH&, Counter, .{ .Count = count, .Step = step }))? => wish: {
+            switch wish {
+                .Add => add: do {
+                    more := u32.saturating.mul(add.args.times, step);
+                    if more > MOST - count {
+                        try add.refuse("org.example.Counter.Error.Full"&, "it only counts to 100"&);
+                    } else {
+                        count += more;
+                        try add.reply(.{ .total = count });
+                        try Counter.changed(bus mut&, PATH&, .{ .Count = count });
+                        if count == MOST { try Counter.emit(bus mut&, PATH&, .{ .Full = .{ .total = count } }) }
+                    }
+                }
+                .Reset => reset: do {
+                    count = 0;
+                    try reset.reply(());
+                    try Counter.changed(bus mut&, PATH&, .{ .Count = count });
+                }
+                .Step => new: do {
+                    step = new.value;
+                    try new.done();
+                    try Counter.changed(bus mut&, PATH&, .{ .Step = step });
+                }
+            }
+        }
+        try asked mut&.done();
+    }
+    return .ok;
+};

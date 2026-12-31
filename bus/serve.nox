@@ -1,0 +1,585 @@
+// Objects that others call. What an interface can do is a type; for each
+// call that comes the program says which objects it has right now, and gets
+// the call as a value of that type. There is nothing to register and
+// nothing to keep in step with the program's own data.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+decode := import("decode.nox");
+message := import("message.nox");
+connection := import("connection.nox");
+
+export { Interface, Method, Change, Later, Asked }
+
+Bus := connection.Bus;
+Error := import("error.nox").Error;
+Message := message.Message;
+Any := decode.Any;
+
+// An interface of this program's objects: its name, the calls it takes, its
+// properties and its signals (`()` for those it hasn't).
+//
+//   Counter := dbus.Interface("org.example.Counter",
+//       union {
+//           Add: dbus.Method(struct { n: u32 }, struct { total: u32 }),
+//           Reset: dbus.Method((), ()),
+//           Step: dbus.Change(u32),                 // others may set this property
+//       },
+//       struct { Count: u32, Step: u32 },
+//       union { Full: struct { total: u32 } });
+//
+// The names are those on the bus; the introspection data other programs ask
+// for is made from it.
+Interface := proc(name: compl str, Asks: type, Properties: type, Signals: type) -> type {
+    return struct { };
+};
+
+with name: compl str, Asks: type, Properties: type, Signals: type {
+    // Its name on the bus.
+    Interface(name, Asks, Properties, Signals).name_text := proc() -> *str { return name& };
+    Interface(name, Asks, Properties, Signals).Asks := Asks;
+    Interface(name, Asks, Properties, Signals).Properties := Properties;
+    Interface(name, Asks, Properties, Signals).Signals := Signals;
+
+    // Tells everybody who listens that something happened to the object at
+    // `path`: `Counter.emit(bus mut&, PATH&, .{ .Full = .{ .total = 9 } })`.
+    Interface(name, Asks, Properties, Signals).emit := proc(bus: *mut Bus, path: *str, signal: Signals) -> Result(Error) {
+        for s: in Signals.variants {
+            if s.active(signal) {
+                if s.value_type == () {
+                    return bus.emit(path, name&, s.name&, ());
+                } else {
+                    return bus.emit(path, name&, s.name&, s.get(signal));
+                }
+            }
+        }
+        return .ok;
+    };
+}
+
+with name: compl str, Asks: type, Properties: type, Signals: type, T: type {
+    // Tells everybody who listens which properties of the object at `path`
+    // have changed, and what they are now:
+    // `Counter.changed(bus mut&, PATH&, .{ .Count = 9 })`.
+    Interface(name, Asks, Properties, Signals).changed := proc(bus: *mut Bus, path: *str, now: T) -> Result(Error) {
+        for f: in T.fields { require(Properties.has.field(f.name), f"`{f.name}` isn't one of the properties of {name}") }
+        return bus.emit(path, PROPERTIES&, "PropertiesChanged"&, (name&, types.fields(now), std.mem.empty(*str)));
+    };
+}
+
+// A method others may call: what it takes and what it gives, each a tuple or
+// a struct with a field for each value (whose names others can see then).
+Method := proc(In: type, Out: type) -> type {
+    return struct { args: In, call: Call };
+};
+
+// A property others may set, to `value`.
+Change := proc(T: type) -> type {
+    return struct { value: T, call: Call };
+};
+
+// A call that waits for its answer.
+Call := struct {
+    bus: *mut Bus,
+    caller: *str,
+    serial: u32,
+    waits: bool,
+    open: *mut bool,            // nobody has answered it
+};
+
+// A call that is answered some other time: `call.later()`.
+Later := proc(Out: type) -> type {
+    return struct { caller: [types.LONGEST_NAME]u8, caller_len: usize, serial: u32, waits: bool };
+};
+
+with In: type, Out: type {
+    Method(In, Out).takes := In;
+    Method(In, Out).gives := Out;
+
+    // Answers the call with what the method gives.
+    Method(In, Out).reply := proc(self: Self, out: Out) -> Result(Error) {
+        self.call.open* = false;
+        if !self.call.waits { return .ok }
+        return connection.reply_to(self.call.bus, self.call.caller, self.call.serial, out);
+    };
+
+    // Answers the call with an error: its name, "org.example.Error.Full", and
+    // what a person should read.
+    Method(In, Out).refuse := proc(self: Self, name: *str, why: *str) -> Result(Error) {
+        return self.call.refuse(name, why);
+    };
+
+    // To be answered later: the message can be dropped then, and other calls
+    // are taken meanwhile. The caller waits for 25 seconds, as a rule.
+    Method(In, Out).later := proc(self: Self) -> Later(Out) {
+        self.call.open* = false;
+        out := Later(Out){ .caller = [0].repeat(types.LONGEST_NAME), .caller_len = self.call.caller.len, .serial = self.call.serial, .waits = self.call.waits };
+        std.mem.copy(out.caller mut&[0..out.caller_len], self.call.caller);
+        return out;
+    };
+}
+
+with T: type {
+    Change(T).changes := T;
+
+    // Says that the property has the new value now. (Tell those who follow
+    // it as well, with `changed` of the interface.)
+    Change(T).done := proc(self: Self) -> Result(Error) {
+        self.call.open* = false;
+        if !self.call.waits { return .ok }
+        return connection.reply_to(self.call.bus, self.call.caller, self.call.serial, ());
+    };
+
+    // Says no: the name of an error, and what a person should read.
+    Change(T).refuse := proc(self: Self, name: *str, why: *str) -> Result(Error) {
+        return self.call.refuse(name, why);
+    };
+}
+
+with Out: type {
+    // Answers the call with what the method gives.
+    Later(Out).reply := proc(this: *Self, bus: *mut Bus, out: Out) -> Result(Error) {
+        if !this*.waits { return .ok }
+        return connection.reply_to(bus, (*str).from_unchecked(this*.caller&[0..this*.caller_len]), this*.serial, out);
+    };
+
+    // Answers it with an error: its name, and what a person should read.
+    Later(Out).refuse := proc(this: *Self, bus: *mut Bus, name: *str, why: *str) -> Result(Error) {
+        if !this*.waits { return .ok }
+        return connection.refuse_to(bus, (*str).from_unchecked(this*.caller&[0..this*.caller_len]), this*.serial, name, why);
+    };
+}
+
+// Answers with an error.
+Call.refuse := proc(self: Self, name: *str, why: *str) -> Result(Error) {
+    self.open* = false;
+    if !self.waits { return .ok }
+    return connection.refuse_to(self.bus, self.caller, self.serial, name, why);
+};
+
+// ------------------------------------------------------------ a call that came
+
+What := union { method:, get:, get_all:, set:, introspect:, other: };
+
+// Somebody's call, held against the objects this program has:
+//
+//   asked := bus mut&.asked(m&);
+//   if (try asked mut&.at("/org/example/Counter"&, Counter, .{ .Count = count, .Step = step }))? => wish: {
+//       switch wish {
+//           .Add => add: do {
+//               count += add.args.n;
+//               try add.reply(.{ .total = count });
+//           }
+//           ...
+//       }
+//   }
+//   try asked mut&.done();
+//
+// `at` answers questions for properties and for what the object can do by
+// itself; `done` answers what no object took. A message that isn't a call
+// goes through both without anything happening.
+Asked := struct {
+    bus: *mut Bus,
+    m: *Message,
+    what: What = .other,
+    interface: *str,                // the method's or the property's
+    name: *str,
+    value: ?Any = null,             // what a property is to be
+    open: bool,                     // it has no answer yet
+    given: bool = false,            // the program has it, to answer
+    object: bool = false,           // there is an object at its path
+    knows: bool = false,            // which has the interface
+    fixed: bool = false,            // and the property to be set, which can't be
+};
+
+PROPERTIES := "org.freedesktop.DBus.Properties";
+INTROSPECTABLE := "org.freedesktop.DBus.Introspectable";
+PEER := "org.freedesktop.DBus.Peer";
+
+// Looks at `m`, which `next` gave: see `Asked`.
+Bus.asked := proc(this: *mut Self, m: *Message) -> Asked {
+    this*.xml mut&.clear();
+    this*.below mut&.clear();
+    out := Asked{ .bus = this, .m = m, .interface = m*.interface, .name = m*.member, .open = m*.kind == .call };
+    if m*.interface.eq(PROPERTIES&) {
+        out.interface = ""&;
+        if m*.member.eq("Get"&) {
+            if m.read((*str, *str)).ok => a: {
+                out.what = .get;
+                out.interface = a.0;
+                out.name = a.1;
+            }
+        } else if m*.member.eq("GetAll"&) {
+            if m.read((*str,)).ok => a: {
+                out.what = .get_all;
+                out.interface = a.0;
+            }
+        } else if m*.member.eq("Set"&) {
+            if m.read((*str, *str, Any)).ok => a: {
+                out.what = .set;
+                out.interface = a.0;
+                out.name = a.1;
+                out.value = a.2;
+            }
+        }
+    } else if m*.interface.eq(INTROSPECTABLE&) {
+        if m*.member.eq("Introspect"&) { out.what = .introspect }
+    } else if !m*.interface.eq(PEER&) {
+        out.what = .method;
+    }
+    return out;
+};
+
+// Whether it is for the object at `path` and its interface `I`: when it
+// isn't, `at` needn't be asked, nor the properties found out for it. (What
+// an object has is to be said to those who look around, too.)
+Asked.wants := proc(this: *mut Self, path: *str, I: type) -> bool {
+    if !this*.open or this*.given { return false }
+    here := path.eq(this*.m*.path);
+    if here { this*.object = true }
+    if this*.what == .introspect { return here or below(this*.m*.path, path) != null }
+    return here and this*.what != .other and (this*.interface.len == 0 or this*.interface.eq(I.name_text()));
+};
+
+// The way from `path` on to `other`; null when that isn't below it.
+below := proc(path: *str, other: *str) -> ?*str {
+    if path.len == 1 { return other.part(1, other.len) if other.len > 1 else null }
+    if !other.starts_with(path) or other.len < path.len + 2 or other[path.len]* != '/' { return null }
+    return other.part(path.len + 1, other.len);
+};
+
+// Says that the object at `path` has the interface `I` (made by
+// `dbus.Interface`), and what its properties are just now. Gives the call if
+// it is for that: a method, or a property to be changed.
+Asked.at := proc(this: *mut Self, path: *str, I: type, properties: I.Properties) -> Result(Error, ?I.Asks) {
+    switch try part_of(this, path, I.name_text(), description(I)) {
+        .none do { }
+        .property do { try give_property(this, I.Properties, properties) }
+        .properties do {
+            this*.open = false;
+            if I.Properties == () {
+                try this*.bus.reply(this*.m, (types.fields(NoFields{ }),));
+            } else {
+                try this*.bus.reply(this*.m, (types.fields(properties),));
+            }
+        }
+        .change do {
+            if I.Properties != () {
+                for f: in I.Properties.fields { note_fixed(this, f.name&) }
+            }
+            return wish_of(this, I.Asks);
+        }
+        .call do { return wish_of(this, I.Asks) }
+    }
+    return .{ .ok = null };
+};
+
+NoFields := struct { };
+
+// What a call wants of the interface it is held against.
+Part := union { none:, property:, properties:, change:, call: };
+
+// (All that `at` does for any interface: a program has it once.)
+part_of := proc(this: *mut Asked, path: *str, name: *str, says: *str) -> Result(Error, Part) {
+    if !this*.open or this*.given { return .{ .ok = .none } }
+    if !path.eq(this*.m*.path) {
+        if this*.what == .introspect {
+            if below(this*.m*.path, path)? => way: { try has_below(this, way) }
+        }
+        return .{ .ok = .none };
+    }
+    this*.object = true;
+    // (an interface may be left out)
+    ours := this*.interface.len == 0 or this*.interface.eq(name);
+    switch this*.what {
+        .introspect do {
+            try this*.bus*.xml mut&.extend(this*.bus*.a, says);
+            return .{ .ok = .none };
+        }
+        .other do { return .{ .ok = .none } }
+        .get_all do {
+            this*.knows = this*.knows or ours;
+            return .{ .ok = .properties if ours and this*.interface.len > 0 else .none };
+        }
+        else { }
+    }
+    if !ours { return .{ .ok = .none } }
+    this*.knows = true;
+    return .{ .ok = .property if this*.what == .get else .change if this*.what == .set else .call };
+};
+
+note_fixed := proc(this: *mut Asked, name: *str) {
+    if this*.name.eq(name) { this*.fixed = true }
+};
+
+// Answers with the property asked for.
+give_property := proc(this: *mut Asked, P: type, properties: P) -> Result(Error) {
+    if P != () {
+        for f: in P.fields {
+            if this*.name.eq(f.name&) {
+                if f.value_type.is.optional() {
+                    if f.get(properties)? => there: {
+                        this*.open = false;
+                        return this*.bus.reply(this*.m, (types.variant(there),));
+                    }
+                } else {
+                    this*.open = false;
+                    return this*.bus.reply(this*.m, (types.variant(f.get(properties)),));
+                }
+            }
+        }
+    }
+    return .ok;
+};
+
+// The call as one of the union's variants.
+wish_of := proc(this: *mut Asked, Asks: type) -> Result(Error, ?Asks) {
+    if Asks != () {
+        for v: in Asks.variants {
+            V := v.value_type;
+            require(V.has.decl("takes") or V.has.decl("changes"), f"`{v.name}` needs to be a dbus.Method(what it takes, what it gives) or a dbus.Change(the property's type)");
+            if V.has.decl("takes") {
+                if try is_call(this, v.name&, types.body_signature(V.takes)) {
+                    out: Asks = undefined;
+                    if V.takes == () {
+                        v.set(out mut&, .{ .args = (), .call = taken(this) });
+                    } else {
+                        at: usize = 0;
+                        v.set(out mut&, .{ .args = decode.in_a_row(V.takes, this*.m*.values, at mut&), .call = taken(this) });
+                    }
+                    return .{ .ok = out };
+                }
+            } else {
+                if is_change(this, v.name&) {
+                    value := this*.value?.as(V.changes);
+                    if value == .err {
+                        try is_other(this, types.signature_of(V.changes));
+                        return .{ .ok = null };
+                    }
+                    out: Asks = undefined;
+                    v.set(out mut&, .{ .value = value.ok, .call = taken(this) });
+                    return .{ .ok = out };
+                }
+            }
+        }
+    }
+    return .{ .ok = null };
+};
+
+// Whether it calls this method. With other values than it takes, the call
+// is answered here.
+is_call := proc(this: *mut Asked, name: *str, takes: *str) -> Result(Error, bool) {
+    if this*.what != .method or !this*.open or !this*.name.eq(name) { return false }
+    if this*.m*.signature.eq(takes) { return true }
+    this*.open = false;
+    try this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{name} takes ({takes}), not ({this*.m*.signature})"));
+    return false;
+};
+
+is_change := proc(this: *Asked, name: *str) -> bool {
+    return this*.what == .set and this*.value != null and this*.name.eq(name);
+};
+
+is_other := proc(this: *mut Asked, is: *str) -> Result(Error) {
+    this*.open = false;
+    return this*.bus.refuse(this*.m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{this*.name} is of type {is}, not {this*.value?.signature}"));
+};
+
+// The call, now the program's to answer.
+taken := proc(this: *mut Asked) -> Call {
+    this*.given = true;
+    return .{ .bus = this*.bus, .caller = this*.m*.sender, .serial = this*.m*.serial, .waits = this*.m*.wants_reply, .open = this*.open mut& };
+};
+
+// A text to answer with, kept until the next call.
+words := proc(this: *mut Asked, text: Format) -> Result(Error, *str) {
+    out := this*.bus*.xml mut&;
+    out.clear();
+    try out.append_n(this*.bus*.a, 0, text.len());
+    return text.write_to(out*.elems).ok;
+};
+
+// Answers whatever no object took: what there is at this path, the few
+// things every program answers, and else an error that says what is missing.
+Asked.done := proc(this: *mut Self) -> Result(Error) {
+    if !this*.open { return .ok }
+    this*.open = false;
+    m := this*.m;
+    bus := this*.bus;
+    if this*.given {
+        return bus.refuse(m, "org.freedesktop.DBus.Error.Failed"&, "the program gave no answer"&);
+    }
+    if m*.interface.eq(PEER&) {
+        if m*.member.eq("Ping"&) { return bus.reply(m, ()) }
+        if m*.member.eq("GetMachineId"&) {
+            id: [32]u8 = undefined;
+            if machine_id(bus*.stream, id mut&) { return bus.reply(m, ((*str).from_unchecked(id&[..]),)) }
+        }
+    }
+    if this*.what == .other {
+        known := m*.interface.eq(PROPERTIES&) and (m*.member.eq("Get"&) or m*.member.eq("GetAll"&) or m*.member.eq("Set"&));
+        if known { return bus.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs"&, try words(this, f"{m*.member} doesn't take ({m*.signature})")) }
+        return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod"&, try words(this, f"{m*.interface} has no method {m*.member}"));
+    }
+    if this*.what == .introspect and (this*.object or bus*.below.elems.len > 0) { return introspect(this) }
+    if !this*.object {
+        return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownObject"&, try words(this, f"there is no object at {m*.path}"));
+    }
+    if this*.what == .get_all and this*.interface.len == 0 {
+        return bus.refuse(m, "org.freedesktop.DBus.Error.InvalidArgs"&, "GetAll needs the name of an interface"&);
+    }
+    if !this*.knows {
+        wanted := this*.interface if this*.interface.len > 0 else m*.interface;
+        return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownInterface"&, try words(this, f"{m*.path} has no interface {wanted}"));
+    }
+    if this*.fixed { return bus.refuse(m, "org.freedesktop.DBus.Error.PropertyReadOnly"&, try words(this, f"{this*.name} can't be changed")) }
+    if this*.what == .get or this*.what == .set {
+        return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownProperty"&, try words(this, f"{m*.path} has no property {this*.name}"));
+    }
+    return bus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod"&, try words(this, f"{m*.path} has no method {this*.name}"));
+};
+
+// The number of this computer, as every program tells it.
+machine_id := proc(s: std.stream.Stream, out: *mut [32]u8) -> bool {
+    for path: in ["/etc/machine-id"&, "/var/lib/dbus/machine-id"&] {
+        f := std.fs.File.open(s, path, .{ }).ok orelse continue;
+        defer f.close(s);
+        got: usize = 0;
+        while got < 32 {
+            n := f.read(s, out[got..]).ok orelse break;
+            if n == 0 { break }
+            got += n;
+        }
+        if got == 32 { return std.unicode.utf8_validate(out[..]) }
+    }
+    return false;
+};
+
+// ------------------------------------------------------------ introspection
+
+Xml := List(u8);
+
+// Remembers the first step of the way to an object below the one asked.
+has_below := proc(this: *mut Asked, way: *str) -> Result(Error) {
+    name := way[0..way.index_of_scalar('/')? orelse way.len];
+    list := this*.bus*.below mut&;
+    with old := list*.elems.split("\n"&) while old mut&.next()? => o: {
+        if o.eq(name) { return .ok }
+    }
+    try list.extend(this*.bus*.a, name);
+    try list.append(this*.bus*.a, '\n');
+    return .ok;
+};
+
+introspect := proc(this: *mut Asked) -> Result(Error) {
+    bus := this*.bus;
+    a := bus*.a;
+    whole: Xml = .{ };
+    defer whole mut&.drop(a);
+    try whole mut&.extend(a, "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"&);
+    if this*.object {
+        try whole mut&.extend(a, bus*.xml.elems);
+        try whole mut&.extend(a, STANDARD&);
+    }
+    with names := bus*.below.elems.split("\n"&) while names mut&.next()? => name: {
+        if name.len > 0 { try add(whole mut&, a, "  <node name=\""&, (*str).from_unchecked(name), "\"/>\n"&) }
+    }
+    try whole mut&.extend(a, "</node>\n"&);
+    return bus.reply(this*.m, ((*str).from_unchecked(whole.elems),));
+};
+
+STANDARD := "  <interface name=\"org.freedesktop.DBus.Properties\">\n    <method name=\"Get\">\n      <arg name=\"interface\" type=\"s\" direction=\"in\"/>\n      <arg name=\"name\" type=\"s\" direction=\"in\"/>\n      <arg name=\"value\" type=\"v\" direction=\"out\"/>\n    </method>\n    <method name=\"GetAll\">\n      <arg name=\"interface\" type=\"s\" direction=\"in\"/>\n      <arg name=\"values\" type=\"a{sv}\" direction=\"out\"/>\n    </method>\n    <method name=\"Set\">\n      <arg name=\"interface\" type=\"s\" direction=\"in\"/>\n      <arg name=\"name\" type=\"s\" direction=\"in\"/>\n      <arg name=\"value\" type=\"v\" direction=\"in\"/>\n    </method>\n    <signal name=\"PropertiesChanged\">\n      <arg name=\"interface\" type=\"s\"/>\n      <arg name=\"changed\" type=\"a{sv}\"/>\n      <arg name=\"invalidated\" type=\"as\"/>\n    </signal>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\">\n      <arg name=\"xml\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n    <method name=\"GetMachineId\">\n      <arg name=\"id\" type=\"s\" direction=\"out\"/>\n    </method>\n  </interface>\n";
+
+add := proc(out: *mut Xml, a: Allocator, before: *str, name: *str, after: *str) -> Result(Error) {
+    try out.extend(a, before);
+    try out.extend(a, name);
+    try out.extend(a, after);
+    return .ok;
+};
+
+// What the interface `I` has, as others ask for it: made from its types
+// while the program is built, so that it is one text there and no code.
+description := proc(I: type) -> *str {
+    static text: [description_length(I)]u8 = described(I);
+    return (*str).from_unchecked(text&[..]);
+};
+
+described := proc(I: type) -> [description_length(I)]u8 {
+    out: [description_length(I)]u8 = undefined;
+    page := Page{ .into = out mut&[..] };
+    describe_interface(page mut&, I);
+    return out;
+};
+
+description_length := proc(I: type) -> usize {
+    page := Page{ };
+    describe_interface(page mut&, I);
+    return page.len;
+};
+
+// A text put together, or (without `into`) only how long it is.
+Page := struct { into: ?*mut []u8 = null, len: usize = 0 };
+
+Page.add := proc(this: *mut Self, texts: *[]*str) {
+    for text: in texts {
+        if this*.into? => into: { std.mem.copy(into[this*.len..this*.len + text*.len], text*) }
+        this*.len += text*.len;
+    }
+};
+
+describe_interface := proc(out: *mut Page, I: type) {
+    out.add(["  <interface name=\""&, I.name_text(), "\">\n"&]&);
+    if I.Asks != () {
+        for v: in I.Asks.variants {
+            V := v.value_type;
+            if V.has.decl("takes") {
+                out.add(["    <method name=\""&, v.name&, "\">\n"&]&);
+                describe_values(out, V.takes, " direction=\"in\""&);
+                describe_values(out, V.gives, " direction=\"out\""&);
+                out.add(["    </method>\n"&]&);
+            } else if I.Properties == () or !I.Properties.has.field(v.name) {
+                describe_property(out, V.changes, v.name&, "write"&);
+            }
+        }
+    }
+    if I.Properties != () {
+        for f: in I.Properties.fields {
+            may: *str = "read"&;
+            if I.Asks != () {
+                for v: in I.Asks.variants {
+                    if v.name&.eq(f.name&) and v.value_type.has.decl("changes") { may = "readwrite"& }
+                }
+            }
+            if f.value_type.is.optional() {
+                describe_property(out, f.value_type.child, f.name&, may);
+            } else {
+                describe_property(out, f.value_type, f.name&, may);
+            }
+        }
+    }
+    if I.Signals != () {
+        for s: in I.Signals.variants {
+            out.add(["    <signal name=\""&, s.name&, "\">\n"&]&);
+            describe_values(out, s.value_type, ""&);
+            out.add(["    </signal>\n"&]&);
+        }
+    }
+    out.add(["  </interface>\n"&]&);
+};
+
+describe_property := proc(out: *mut Page, T: type, name: *str, may: *str) {
+    signature := types.spelled(T);
+    out.add(["    <property name=\""&, name, "\" type=\""&, (*str).from_unchecked(signature&[..]), "\" access=\""&, may, "\"/>\n"&]&);
+};
+
+// The values of a call, an answer or a signal; those of a struct have names.
+describe_values := proc(out: *mut Page, T: type, direction: *str) {
+    if T != () {
+        for f: in T.fields {
+            out.add(["      <arg"&]&);
+            if T.is.struct() { out.add([" name=\""&, f.name&, "\""&]&) }
+            signature := types.spelled(f.value_type);
+            out.add([" type=\""&, (*str).from_unchecked(signature&[..]), "\""&, direction, "/>\n"&]&);
+        }
+    }
+};

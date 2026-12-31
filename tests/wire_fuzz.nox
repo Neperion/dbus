@@ -1,0 +1,96 @@
+// Messages from strangers: whatever the bytes are, they are refused or
+// read, never past their end and without a crash. What is let through can
+// be read whole, and written again it is the same.
+//
+//   nox test tests/wire_fuzz.nox --fuzz=20s
+std := import("std.nox");
+using std.prelude;
+using std.testing;
+decode := import("../bus/decode.nox");
+encode := import("../bus/encode.nox");
+checking := import("../bus/check.nox");
+message := import("../bus/message.nox");
+address := import("../bus/address.nox");
+
+Bytes := List(u8);
+
+// Writes the values of `signature` in `from` again, all of them.
+again := proc(out: *mut Bytes, signature: *str, from: decode.From) {
+    files: List(std.os.Handle) = .{ };
+    defer files mut&.drop(allocator);
+    out.clear();
+    w := encode.Encoder{ .a = allocator, .out = out, .files = files mut& };
+    n: usize = 0;
+    at: usize = 0;
+    while n < signature.len { n += w mut&.again(signature[n..], from, at mut&).ok }
+    std.assert(at == from.bytes.len);
+};
+
+read_values := proc(input: *[]u8) -> Result(Error) {
+    // a byte that says which end comes first, a signature up to a 0, values
+    if input.len < 2 { return .ok }
+    end := input.index_of_scalar(0)? orelse return .ok;
+    if end == 0 { return .ok }
+    values := try allocator.dupe(input[end + 1..]);
+    defer allocator.free(values);
+    signature := input[1..end];
+    if checking.check(values, signature, 2, input[0]* == 'B') == .err { return .ok }
+    text := (*str).parse(signature).ok;
+    files := [decode.Held{ 0 }, .{ 0 }];
+    first: Bytes = .{ };
+    defer first mut&.drop(allocator);
+    second: Bytes = .{ };
+    defer second mut&.drop(allocator);
+    again(first mut&, text, .{ .bytes = values, .files = files&[..] });
+    // (what is between the values is 0 from here on, and files are counted)
+    more := [decode.Held{ 0 }].repeat(64);
+    if first.elems.len > 256 { return .ok }
+    try expect(checking.check(first.elems, text, 64, false) == .ok);
+    again(second mut&, text, .{ .bytes = first.elems, .files = more&[..] });
+    return expect(first.elems.eq(second.elems));
+};
+
+test_values := proc() -> Result(Error) {
+    return fuzz(read_values, .{ .name = "values"&, .max_len = 2048, .seeds = [
+        "lsau\0\x02\0\0\0hi\0\0\x08\0\0\0\x01\0\0\0\x07\0\0\0"&,
+        "Bqs\0\x01\x02\0\0\0\0\0\x02hi\0"&,
+        "lva{sv}\0\x01u\0\0\x05\0\0\0\x18\0\0\0\0\0\0\0\x01\0\0\0a\0\x02as\0\0\0\0\0\0\0\0\0\0\0"&,
+        "l(yv)ht\0\x05\x01v\0\x01y\0\x09\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0"&,
+        "Bada(ii)\0\0\0\0\x08\0\0\0\0\x3f\xf8\0\0\0\0\0\0\0\0\0\x08\0\0\0\0\0\0\0\x01\0\0\0\x02"&,
+    ]& });
+};
+
+read_message := proc(input: *[]u8) -> Result(Error) {
+    length := checking.whole_length(input, 4096);
+    if length == .err or length.ok == 0 or length.ok > input.len { return .ok }
+    len := length.ok;
+    memory := try allocator.alloc(u64, (len + 7) / 8);
+    std.mem.copy(message.bytes_of(memory)[0..len], input[0..len]);
+    m := message.Message{ .kind = .call, .serial = 0, .values = .{ .bytes = std.mem.empty(u8), .files = std.mem.empty(decode.Held) }, .memory = memory, .files = std.mem.empty(decode.Held), .a = allocator, .stream = std.stream.Stream.blocking() };
+    defer m mut&.drop();
+    if m mut&.open(len) == null or !m mut&.check(len) { return .ok }
+    keep(m&.first_text().len);
+    keep(m&.read((*str, u32)) == .ok);
+    out: Bytes = .{ };
+    defer out mut&.drop(allocator);
+    again(out mut&, m.signature, m.values);
+    return .ok;
+};
+
+test_messages := proc() -> Result(Error) {
+    return fuzz(read_message, .{ .name = "messages"&, .max_len = 4096, .seeds = [
+        "l\x01\0\x01\x04\0\0\0\x07\0\0\0\x27\0\0\0\x01\x01o\0\x01\0\0\0/\0\0\0\0\0\0\0\x03\x01s\0\x02\0\0\0Do\0\0\0\0\0\0\x08\x01g\0\x01u\0\0\x09\0\0\0"&,
+        "B\x01\0\x01\0\0\0\x04\0\0\0\x09\0\0\0\x27\x01\x01o\0\0\0\0\x01/\0\0\0\0\0\0\0\x03\x01s\0\0\0\0\x02Do\0\0\0\0\0\0\x08\x01g\0\x01u\0\0\0\0\x01\x02"&,
+    ]& });
+};
+
+test_addresses := proc() -> Result(Error) {
+    return fuzz(proc(input: *[]u8) -> Result(Error) {
+        places := address.Places{ .rest = input };
+        while places mut&.next()? => place: {
+            into: [128]u8 = undefined;
+            if address.socket_path(place, into mut&)? => path: { try expect(path.len > 0 and path.len <= 128) }
+        }
+        return .ok;
+    }, .{ .name = "addresses"&, .max_len = 300, .seeds = ["unix:path=/run/user/1000/bus,guid=12;unix:abstract=/tmp/x%20y"&, "unix:runtime=yes"&]& });
+};

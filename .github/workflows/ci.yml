@@ -1,0 +1,67 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "20 4 * * 1"      # the fuzz tests for longer, each Monday
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: dbus
+      - uses: actions/checkout@v4
+        with:
+          repository: Neperion/nox
+          path: nox
+      - id: nox
+        run: echo "sha=$(git -C nox rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        id: nox-cache
+        with:
+          path: nox/bin
+          key: nox-${{ runner.os }}-${{ runner.arch }}-${{ steps.nox.outputs.sha }}
+      - name: Build Nox
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'Linux'
+        run: cd nox && sh bootstrap/build.sh
+      - name: Build Nox (macOS)
+        if: steps.nox-cache.outputs.cache-hit != 'true' && runner.os == 'macOS'
+        run: cd nox && sh bootstrap/build.sh --from seed
+      - run: echo "$GITHUB_WORKSPACE/nox/bin" >> "$GITHUB_PATH"
+      - name: Packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus libglib2.0-bin
+      - name: Packages (macOS)
+        if: runner.os == 'macOS'
+        run: brew install dbus
+      - name: Tests
+        working-directory: dbus
+        run: |
+          nox test tests/wire_test.nox
+          nox test -O fast tests/wire_test.nox
+          nox test tests/bus_test.nox
+          nox test -O fast tests/bus_test.nox
+      - name: Fuzz tests
+        working-directory: dbus
+        run: nox test tests/wire_fuzz.nox --fuzz=${{ github.event_name == 'schedule' && '10m' || '10s' }}
+      - name: The README's program, and other programs that call ours
+        working-directory: dbus
+        run: |
+          export DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address=1 --address=unix:path=/tmp/dbus-ci)"
+          nox run tests/readme.nox
+          nox run tests/others.nox
+          nox run -O fast benchmarks/bench.nox
+      - name: Quality bar (docs/reference/libraries.md in Nox)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: dbus
+        run: nox run ../nox/tools/library.nox -- --target x86_64-windows --target aarch64-macos --target aarch64-linux --target wasm32-freestanding

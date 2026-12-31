@@ -1,0 +1,901 @@
+// The connection to a bus: messages out, messages in, and the few things
+// every program asks the bus itself.
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+types := import("types.nox");
+decode := import("decode.nox");
+encode := import("encode.nox");
+checking := import("check.nox");
+message := import("message.nox");
+address := import("address.nox");
+rules := import("rules.nox");
+errors := import("error.nox");
+
+export { Bus, Object, CallOptions, OwnOptions, Ownership, Listening, Property, Refusal, SECOND, over, post, reply_to, refuse_to }
+
+os := std.os;
+unix := std.net.unix;
+Stream := std.stream.Stream;
+Message := message.Message;
+Outgoing := message.Outgoing;
+Rule := rules.Rule;
+Error := errors.Error;
+Reason := errors.Reason;
+
+reason_of := proc(name: *str) -> Reason {
+    if !name.starts_with("org.freedesktop.DBus.Error."&) { return .other }
+    last := name["org.freedesktop.DBus.Error.".len..];
+    if last.eq("ServiceUnknown"&) or last.eq("NameHasNoOwner"&) or last.starts_with("Spawn."&) { return .nobody }
+    if last.eq("UnknownMethod"&) or last.eq("UnknownObject"&) or last.eq("UnknownInterface"&) or last.eq("UnknownProperty"&) { return .unknown }
+    if last.eq("AccessDenied"&) or last.eq("AuthFailed"&) or last.eq("InteractiveAuthorizationRequired"&) or last.eq("PropertyReadOnly"&) { return .denied }
+    if last.eq("InvalidArgs"&) or last.eq("InvalidSignature"&) { return .bad_arguments }
+    if last.eq("NoReply"&) or last.eq("Timeout"&) or last.eq("TimedOut"&) { return .timed_out }
+    return .other;
+};
+
+// What a call goes to: an object of a program, and which of its interfaces.
+//
+//   LOGIN := dbus.Object{ "org.freedesktop.login1"&, "/org/freedesktop/login1"&, "org.freedesktop.login1.Manager"& };
+Object := struct {
+    name: *str,                 // the program, by its name on the bus
+    path: *str,
+    interface: *str,
+};
+
+// In nanoseconds, as every time here is.
+SECOND: u64 = 1_000_000_000;
+
+// How a call is made.
+CallOptions := struct {
+    ns: ?u64 = 25 * SECOND,     // how long to wait for the answer, in nanoseconds (null: as long as it takes)
+    start: bool = true,         // the bus may start the program, when it isn't running
+    interactive: bool = false,  // the person may be asked whether it is allowed (give them time: `.ns = null`)
+};
+
+// How `Bus.own` takes a name.
+OwnOptions := struct {
+    replace: bool = false,      // take it from a program that lets others have it
+    let_go: bool = false,       // let others take it from this one
+    queue: bool = false,        // when it is taken: get it once the others are gone
+};
+
+// Whose a name is now.
+Ownership := union {
+    ours:,
+    queued:,                    // it will be ours once nobody before us wants it
+    taken:,
+};
+
+// What `Bus.listen` started, for `Bus.stop`.
+Listening := struct { number: u32 };
+
+BUS := Object{ "org.freedesktop.DBus"&, "/org/freedesktop/DBus"&, "org.freedesktop.DBus"& };
+PROPERTIES := "org.freedesktop.DBus.Properties";
+
+Heard := struct { number: u32, rule: Rule, text: *str };
+
+// Who has a name that signals are listened to from.
+Owner := struct { name: *str, text: *str, now: *str, uses: u32 };
+
+// A connection to a message bus. One thread at a time may use it.
+Bus := struct {
+    a: Allocator,
+    stream: Stream,
+    socket: unix.Connection,
+    open: bool = true,
+    hands_files: bool = false,          // the bus hands over open files
+    name: *str = ""&,                   // the one the bus gave us, ":1.42"
+    serial: u32 = 0,
+    inbox: *mut []u8,                   // what was read: `from..to` isn't a message's yet
+    from: usize = 0,
+    to: usize = 0,
+    files: List(decode.Held) = .{ },    // that came, and aren't a message's yet
+    kept: List(Message) = .{ },         // that came while a call waited for its answer
+    first: usize = 0,                   // the first of them
+    out: List(u8) = .{ },               // the message being written
+    out_files: List(os.Handle) = .{ },
+    heard: List(Heard) = .{ },
+    owners: List(Owner) = .{ },
+    late: List(u32) = .{ },             // calls nobody waits for any more
+    refused: ?Message = null,           // the last answer that was an error
+    numbers: u32 = 0,
+    xml: List(u8) = .{ },               // what `Asked` found out about the object asked for
+    below: List(u8) = .{ },             // and the names of those below it
+    most: usize = 0x800_0000,           // the longest message taken, in bytes (at most 128 MiB)
+};
+
+INBOX: usize = 16 * 1024;
+
+// ------------------------------------------------------------ connecting
+
+// Connects to the user's bus, where the programs of their session are.
+//
+//   bus := try dbus.Bus.session(a, Stream.blocking());
+//   defer bus mut&.drop();
+Bus.session := proc(a: Allocator, s: Stream) -> Result(Error, Self) {
+    where := (try address.session(a))? orelse return .no_bus;
+    defer a.free(where);
+    return Self.connect(a, s, where);
+};
+
+// Connects to the system's bus, where its services are.
+Bus.system := proc(a: Allocator, s: Stream) -> Result(Error, Self) {
+    where := try address.system(a);
+    defer a.free(where);
+    return Self.connect(a, s, where);
+};
+
+// Connects to the bus at an address, "unix:path=/run/user/1000/bus"; of
+// several, with `;` between them, to the first that answers.
+Bus.connect := proc(a: Allocator, s: Stream, where: *[]u8) -> Result(Error, Self) {
+    why: Error = .no_bus;
+    places := address.Places{ .rest = where };
+    while places mut&.next()? => place: {
+        into: [128]u8 = undefined;
+        path := address.socket_path(place, into mut&)? orelse continue;
+        switch unix.connect(s, path) {
+            .ok => socket: do {
+                switch enter(a, s, socket) {
+                    .ok => bus: do { return bus }
+                    .err => e: do { why = e }
+                }
+            }
+            .err => e: do {
+                if e != .not_found and e != .connection_refused { why = .{ .socket = .{ e } } }
+            }
+        }
+    }
+    return why;
+};
+
+// A connection over a socket that is there already, before anything is said.
+over := proc(a: Allocator, s: Stream, socket: unix.Connection) -> Result(Error, Bus) {
+    inbox := a.alloc(u8, INBOX);
+    if inbox == .err {
+        socket.close(s);
+        return .out_of_memory;
+    }
+    return Bus{ .a = a, .stream = s, .socket = socket, .inbox = inbox.ok };
+};
+
+enter := proc(a: Allocator, s: Stream, socket: unix.Connection) -> Result(Error, Bus) {
+    bus := try over(a, s, socket);
+    done := false;
+    defer {
+        if !done { bus mut&.drop() }
+    }
+    try authenticate(bus mut&);
+    hello := try bus mut&.call(BUS, "Hello"&, (), .{ });
+    defer hello mut&.drop();
+    (name:,) = try hello&.read((*str,));
+    bus.name = try a.dupe_str(name);
+    done = true;
+    return bus;
+};
+
+// Ends the connection and frees all it had; what others listened to or
+// called here is gone then.
+Bus.drop := proc(this: *mut Self) {
+    a := this*.a;
+    shut(this);
+    while this*.first < this*.kept.elems.len {
+        this*.kept.elems[this*.first].drop();
+        this*.first += 1;
+    }
+    this*.kept mut&.drop(a);
+    forget_refusal(this);
+    for f: in this*.files.elems { std.fs.File{ .handle = f*.handle }.close(this*.stream) }
+    this*.files mut&.drop(a);
+    this*.out mut&.drop(a);
+    this*.out_files mut&.drop(a);
+    for h: in this*.heard.elems { drop_heard(a, h) }
+    this*.heard mut&.drop(a);
+    for o: in this*.owners.elems { drop_owner(a, o) }
+    this*.owners mut&.drop(a);
+    this*.late mut&.drop(a);
+    this*.xml mut&.drop(a);
+    this*.below mut&.drop(a);
+    if this*.name.len > 0 { a.free(this*.name) }
+    a.free(this*.inbox);
+    this* = undefined;
+};
+
+shut := proc(this: *mut Bus) {
+    if this*.open { this*.socket.close(this*.stream) }
+    this*.open = false;
+};
+
+// Who this program is, as the bus asks: the user it runs as, which the bus
+// sees on the socket anyway. A program in a container can have another
+// number there than outside; then the bus is told to look for itself.
+authenticate := proc(this: *mut Bus) -> Result(Error) {
+    digits: [20]u8 = undefined;
+    line: [80]u8 = undefined;
+    n: usize = 0;
+    for part: in ["\0AUTH EXTERNAL "&, f"{user_id()}".write_to(digits mut&[..]).ok, "\r\n"&], k: in 0.. {
+        for c: in part {
+            if k == 1 {
+                line[n] = '3';              // (a digit is 0x30 to 0x39: its two hexadecimal digits)
+                n += 1;
+            }
+            line[n] = c*;
+            n += 1;
+        }
+    }
+    try say(this, line&[0..n]);
+    answer := try read_line(this);
+    if answer.starts_with("REJECTED"&) {
+        try say(this, "AUTH EXTERNAL\r\n"&);
+        answer = try read_line(this);
+        if answer.starts_with("DATA"&) {
+            try say(this, "DATA\r\n"&);
+            answer = try read_line(this);
+        }
+    }
+    if !answer.starts_with("OK"&) { return .no_entry }
+    // (what follows BEGIN needn't wait for the answer to what is before it)
+    try say(this, "NEGOTIATE_UNIX_FD\r\nBEGIN\r\n"&);
+    this*.hands_files = (try read_line(this)).starts_with("AGREE_UNIX_FD"&);
+    return .ok;
+};
+
+user_id := proc() -> u32 {
+    if builtin.target.os == .linux {
+        linux := os.linux;
+        // (32-bit systems have a call of their own for ids of 32 bits)
+        if linux.SYS.type.has.field("geteuid32") {
+            return u32.truncate(linux.syscall(linux.SYS.geteuid32, ()));
+        } else {
+            return u32.truncate(linux.syscall(linux.SYS.geteuid, ()));
+        }
+    } else if builtin.target.os == .windows or builtin.target.arch == .wasm32 {
+        return 0;
+    } else {
+        return import("user.nox").geteuid();
+    }
+};
+
+say := proc(this: *mut Bus, text: *[]u8) -> Result(Error) {
+    return written(this, this*.socket.write_all(this*.stream, text));
+};
+
+// A line of the bus's while it asks who we are, without its end. What comes
+// after it stays in the inbox.
+read_line := proc(this: *mut Bus) -> Result(Error, *[]u8) {
+    until := end_after(this, 5 * SECOND);
+    seen: usize = 0;
+    while true {
+        text := this*.inbox[this*.from..this*.to];
+        while seen + 1 < text.len {
+            if text[seen]* == '\r' and text[seen + 1]* == '\n' {
+                this*.from += seen + 2;
+                return text[0..seen];
+            }
+            seen += 1;
+        }
+        if text.len > 1024 { return .damaged }
+        if !try fill(this, until) { return .timed_out }
+    }
+};
+
+// ------------------------------------------------------------ out
+
+// What a program calls a write that went wrong because the bus is gone.
+written := proc(this: *mut Bus, r: Result(os.Error)) -> Result(Error) {
+    if r.err => e: {
+        shut(this);
+        if e == .broken_pipe or e == .connection_reset { return .closed }
+        return .{ .socket = .{ e } };
+    }
+    return .ok;
+};
+
+// Sends a message with the values `values`; its number is `m*.serial`.
+post := proc(this: *mut Bus, m: *mut Outgoing, values: encode.Values) -> Result(Error) {
+    if !this*.open { return .closed }
+    if m*.to.len > 0 and !types.name_ok(m*.to) or m*.interface.len > 0 and !types.interface_ok(m*.interface) { return .bad_name }
+    if m*.member.len > 0 and !types.member_ok(m*.member) or m*.error.len > 0 and !types.interface_ok(m*.error) { return .bad_name }
+    this*.serial = after(this*.serial);
+    m*.serial = this*.serial;
+    this*.out mut&.clear();
+    this*.out_files mut&.clear();
+    w := encode.Encoder{ .a = this*.a, .out = this*.out mut&, .files = this*.out_files mut& };
+    try message.write_message(w mut&, m, values);
+    bytes: *[]u8 = this*.out.elems;
+    files := this*.out_files.elems;
+    if files.len > 0 {
+        if !this*.hands_files { return .no_files }
+        if files.len > unix.max_fds { return .too_long }
+        switch this*.socket.send(this*.stream, bytes, files) {
+            .ok => n: do { bytes = bytes[n..] }
+            .err => e: do { return written(this, .{ .err = e }) }
+        }
+    }
+    r := written(this, this*.socket.write_all(this*.stream, bytes));
+    // (a picture sent once needn't stay in memory)
+    if this*.out.elems.len > KEEP {
+        this*.out mut&.drop(this*.a);
+        this*.out = .{ };
+    }
+    return r;
+};
+
+send_call := proc(this: *mut Bus, to: Object, method: *str, values: encode.Values, options: CallOptions, no_answer: bool) -> Result(Error, u32) {
+    if !types.path_ok(to.path) { return .bad_path }
+    if to.name.len == 0 or method.len == 0 { return .bad_name }
+    flags: u8 = 0;
+    if no_answer { flags |= message.NO_REPLY }
+    if !options.start { flags |= message.NO_START }
+    if options.interactive { flags |= message.MAY_ASK }
+    m := Outgoing{ .kind = .call, .flags = flags, .serial = 0, .to = to.name, .path = to.path, .interface = to.interface, .member = method };
+    try post(this, m mut&, values);
+    return m.serial;
+};
+
+send_signal := proc(this: *mut Bus, path: *str, interface: *str, member: *str, values: encode.Values) -> Result(Error) {
+    if !types.path_ok(path) { return .bad_path }
+    if interface.len == 0 or member.len == 0 { return .bad_name }
+    m := Outgoing{ .kind = .signal, .flags = message.NO_REPLY, .serial = 0, .path = path, .interface = interface, .member = member };
+    return post(this, m mut&, values);
+};
+
+send_reply := proc(this: *mut Bus, caller: *str, serial: u32, values: encode.Values) -> Result(Error) {
+    m := Outgoing{ .kind = .reply, .flags = message.NO_REPLY, .serial = 0, .reply_to = serial, .to = caller };
+    return post(this, m mut&, values);
+};
+
+with T: type {
+    // Calls a method and waits for its answer:
+    //
+    //   answer := try bus mut&.call(LOGIN, "GetSession"&, (id,), .{ });
+    //   defer answer mut&.drop();
+    //   (session:,) = try answer&.read((dbus.Path,));
+    //
+    // `values` are the method's, a tuple or a struct with a field for each.
+    // When the answer is an error, this one is `.refused`, and `refusal` has
+    // its name and text. Signals and calls that come meanwhile are kept for
+    // `next`. A program with a window, and one that is called itself, does
+    // better with `ask`, which doesn't wait.
+    Bus.call := proc(this: *mut Self, to: Object, method: *str, values: T, options: CallOptions) -> Result(Error, Message) {
+        until := end_after(this, options.ns);
+        serial := try send_call(this, to, method, encode.values_of(T, values&), options, false);
+        return wait_answer(this, serial, until);
+    };
+
+    // Calls a method without waiting: the answer comes from `next`, and
+    // `m&.answers(serial)` tells that it is this one's.
+    Bus.ask := proc(this: *mut Self, to: Object, method: *str, values: T, options: CallOptions) -> Result(Error, u32) {
+        return send_call(this, to, method, encode.values_of(T, values&), options, false);
+    };
+
+    // Calls a method whose answer nobody needs, not even an error.
+    Bus.tell := proc(this: *mut Self, to: Object, method: *str, values: T) -> Result(Error) {
+        _ = try send_call(this, to, method, encode.values_of(T, values&), .{ }, true);
+        return .ok;
+    };
+
+    // Tells everybody who listens that something happened: the signal
+    // `member` of `interface`, from the object at `path`.
+    Bus.emit := proc(this: *mut Self, path: *str, interface: *str, member: *str, values: T) -> Result(Error) {
+        return send_signal(this, path, interface, member, encode.values_of(T, values&));
+    };
+
+    // Answers `m`, a call of somebody else's, with what the method gives.
+    // (Nothing is sent when the caller doesn't wait for an answer.)
+    Bus.reply := proc(this: *mut Self, m: *Message, values: T) -> Result(Error) {
+        if !m*.wants_reply { return .ok }
+        return reply_to(this, m*.sender, m*.serial, values);
+    };
+
+    reply_to := proc(this: *mut Bus, caller: *str, serial: u32, values: T) -> Result(Error) {
+        return send_reply(this, caller, serial, encode.values_of(T, values&));
+    };
+
+    // Changes a property: `Set` of the object's properties.
+    Bus.set := proc(this: *mut Self, of: Object, property: *str, value: T) -> Result(Error) {
+        done := try this.call(Object{ of.name, of.path, PROPERTIES& }, "Set"&, (of.interface, property, types.variant(value)), .{ });
+        done mut&.drop();
+        return .ok;
+    };
+}
+
+KEEP: usize = 256 * 1024;
+
+// The next number for a message (0 is none).
+after := proc(serial: u32) -> u32 { return 1 if serial == u32.max else serial + 1 };
+
+// Answers `m`, a call of somebody else's, with an error: its name
+// ("org.example.Error.Full") and what a person should read.
+Bus.refuse := proc(this: *mut Self, m: *Message, name: *str, why: *str) -> Result(Error) {
+    if !m*.wants_reply { return .ok }
+    return refuse_to(this, m*.sender, m*.serial, name, why);
+};
+
+refuse_to := proc(this: *mut Bus, caller: *str, serial: u32, name: *str, why: *str) -> Result(Error) {
+    if name.len == 0 { return .bad_name }
+    m := Outgoing{ .kind = .refusal, .flags = message.NO_REPLY, .serial = 0, .reply_to = serial, .to = caller, .error = name };
+    reason := (why,);
+    return post(this, m mut&, encode.values_of((*str,), reason&));
+};
+
+// ------------------------------------------------------------ in
+
+// A property that was read, and the message it is in.
+Property := struct {
+    value: decode.Any,
+    message: Message,
+};
+
+// Frees what it is in.
+Property.drop := proc(this: *mut Self) { this*.message mut&.drop() };
+
+// The property, if it is a `T`; else the error `.wrong_type`.
+Property.as := proc(this: *Self, T: type) -> Result(Error, T) { return this*.value.as(T) };
+
+// Reads a property:
+//
+//   seat := try bus mut&.get(session, "Seat"&);
+//   defer seat mut&.drop();
+//   (name:, path:) = try seat&.as((*str, dbus.Path));
+//
+// To follow one, `listen` for its changes first and read it then, so that no
+// change is missed in between.
+Bus.get := proc(this: *mut Self, of: Object, property: *str) -> Result(Error, Property) {
+    m := try this.call(Object{ of.name, of.path, PROPERTIES& }, "Get"&, (of.interface, property), .{ });
+    value := m&.read((decode.Any,));
+    if value == .err {
+        m mut&.drop();
+        return .wrong_type;
+    }
+    return Property{ .value = value.ok.0, .message = m };
+};
+
+// Waits for the answer to the call `serial`.
+wait_answer := proc(this: *mut Bus, serial: u32, until: ?i64) -> Result(Error, Message) {
+    forget_refusal(this);
+    while true {
+        came := try receive(this, until);
+        if came == null {
+            try this*.late mut&.append(this*.a, serial);
+            return .timed_out;
+        }
+        m := came?;
+        if !m&.answers(serial) {
+            if this*.kept mut&.append(this*.a, m) == .err {
+                m mut&.drop();
+                return .out_of_memory;
+            }
+            continue;
+        }
+        return judged(this, m);
+    }
+};
+
+// An answer as its call gives it: a value, or `.refused`.
+judged := proc(this: *mut Bus, m: Message) -> Result(Error, Message) {
+    if m.damaged {
+        gone := m;
+        gone mut&.drop();
+        return .damaged;
+    }
+    if m.kind == .refusal {
+        this*.refused = m;
+        return .{ .refused = reason_of(m.error) };
+    }
+    return m;
+};
+
+// Waits for the answer to an `ask`, at most `ns` nanoseconds. Several calls
+// that don't need each other are done sooner this way than one by one:
+//
+//   a := try bus mut&.ask(PLAYER, "Title"&, (), .{ });
+//   b := try bus mut&.ask(PLAYER, "Length"&, (), .{ });
+//   title := try bus mut&.answer(a, dbus.SECOND);
+//   length := try bus mut&.answer(b, dbus.SECOND);
+Bus.answer := proc(this: *mut Self, serial: u32, ns: ?u64) -> Result(Error, Message) {
+    forget_refusal(this);
+    // it may have come while another call waited
+    for m: in this*.kept.elems[this*.first..], i: in this*.first.. {
+        if m.answers(serial) {
+            mine := this*.kept mut&.remove(i);
+            if this*.first == this*.kept.elems.len {
+                this*.kept mut&.clear();
+                this*.first = 0;
+            }
+            return judged(this, mine);
+        }
+    }
+    return wait_answer(this, serial, end_after(this, ns));
+};
+
+// The error a call was answered with last, when that was `.refused`:
+// its name and what a person should read. Until the next call.
+Bus.refusal := proc(this: *Self) -> Refusal {
+    m := this*.refused? orelse return .{ };
+    return .{ .name = m.error, .text = m&.first_text() };
+};
+
+// An answer that is an error.
+Refusal := struct {
+    name: *str = ""&,           // "org.freedesktop.DBus.Error.AccessDenied"
+    text: *str = ""&,           // what happened, for a person to read
+};
+
+forget_refusal := proc(this: *mut Bus) {
+    if this*.refused != null { this*.refused? mut&.drop() }
+    this*.refused = null;
+};
+
+// The next message: a signal that is listened to, a call of somebody else's
+// or the answer to an `ask`. Waits for it at most `ns` nanoseconds (0: not
+// at all, null: as long as it takes); null when none came.
+//
+//   while (try bus mut&.next(null))? => m: {
+//       defer m mut&.drop();
+//       ...
+//   }
+//
+// In a program that waits for other things too, `handle` is what to wait on;
+// call `next(0)` until it gives null first, as messages can have come before.
+Bus.next := proc(this: *mut Self, ns: ?u64) -> Result(Error, ?Message) {
+    until := end_after(this, ns);
+    while true {
+        m: Message = undefined;
+        if this*.first < this*.kept.elems.len {
+            m = this*.kept.elems[this*.first]*;
+            this*.first += 1;
+            if this*.first == this*.kept.elems.len {
+                this*.kept mut&.clear();
+                this*.first = 0;
+            }
+        } else {
+            m = (try receive(this, until))? orelse return null;
+        }
+        if m.damaged { m mut&.drop() } else { return m }
+    }
+};
+
+// What to wait on until there is something to read, with `poll` or in an
+// event loop.
+Bus.handle := proc(this: *Self) -> os.Handle { return os.Handle.from(this*.socket.socket) };
+
+// Whether messages are here already, so that there is nothing to wait for.
+Bus.ready := proc(this: *Self) -> bool {
+    if this*.first < this*.kept.elems.len { return true }
+    have := this*.inbox[this*.from..this*.to];
+    switch checking.whole_length(have, this*.most) {
+        .ok => n: do { return n > 0 and n <= have.len }
+        .err do { return true }
+    }
+};
+
+end_after := proc(this: *Bus, ns: ?u64) -> ?i64 {
+    left := ns? orelse return null;
+    return this*.stream.now(.monotonic) + i64.from(std.math.min(left, u64.from(i64.max / 2)));
+};
+
+// The next message for the program, or for a call that waits; null when
+// none came in time.
+receive := proc(this: *mut Bus, until: ?i64) -> Result(Error, ?Message) {
+    while true {
+        if (try unpack(this))? => m: {
+            r := wanted(this, m mut&);
+            if r.ok => yes: {
+                if yes { return m }
+            }
+            m mut&.drop();
+            if r.err => e: { return e }
+            continue;
+        }
+        if !try fill(this, until) { return null }
+    }
+};
+
+// Reads what has come into the inbox, waiting for it until `until`; false
+// when nothing came.
+fill := proc(this: *mut Bus, until: ?i64) -> Result(Error, bool) {
+    if !this*.open { return .closed }
+    ns: ?u64 = null;
+    if until? => t: { ns = u64.from(std.math.max(t - this*.stream.now(.monotonic), 0)) }
+    socket := std.fs.File{ .handle = this.handle() };
+    readable := socket.wait_readable(this*.stream, ns);
+    if readable.err => e: { return .{ .err = .{ .socket = .{ e } } } }
+    if !readable.ok { return false }
+    try make_room(this);
+    // (room for the files first: once here, they need a place)
+    try this*.files mut&.reserve(this*.a, unix.max_fds);
+    handles: [unix.max_fds]os.Handle = undefined;
+    got := this*.socket.receive(this*.stream, this*.inbox[this*.to..], handles mut&[..]);
+    if got.err => e: {
+        shut(this);
+        if e == .connection_reset { return .closed }
+        return .{ .socket = .{ e } };
+    }
+    n := got.ok;
+    for h: in handles&[0..n.fds] { try this*.files mut&.append(this*.a, .{ .handle = h* }) }
+    if n.len == 0 {
+        shut(this);
+        return .closed;
+    }
+    this*.to += n.len;
+    return true;
+};
+
+// Room in the inbox for what comes next: all of the message that has begun,
+// when its start says how long it is.
+make_room := proc(this: *mut Bus) -> Result(Error) {
+    have := this*.to - this*.from;
+    if this*.from > 0 {
+        if have > 0 {
+            for i: in 0..have { this*.inbox[i]* = this*.inbox[this*.from + i]* }
+        }
+        this*.from = 0;
+        this*.to = have;
+    }
+    needs := checking.whole_length(this*.inbox[0..have], this*.most).ok orelse 0;
+    size := std.math.max(needs, INBOX);
+    if size > this*.inbox.len or this*.inbox.len > KEEP and size < this*.inbox.len / 2 {
+        room := try this*.a.alloc(u8, size);
+        std.mem.copy(room[0..have], this*.inbox[0..have]);
+        this*.a.free(this*.inbox);
+        this*.inbox = room;
+    }
+    return .ok;
+};
+
+// A whole message from the inbox; null when none is there. When memory runs
+// out it stays there.
+unpack := proc(this: *mut Bus) -> Result(Error, ?Message) {
+    while true {
+        have := this*.inbox[this*.from..this*.to];
+        length := checking.whole_length(have, this*.most);
+        if length == .err {
+            // where the next message starts can't be known any more
+            shut(this);
+            this*.from = this*.to;
+            return .damaged;
+        }
+        len := length.ok;
+        if len == 0 or have.len < len { return null }
+        memory := try this*.a.alloc(u64, (len + 7) / 8);
+        std.mem.copy(message.bytes_of(memory)[0..len], have[0..len]);
+        m := Message{ .kind = .call, .serial = 0, .values = .{ .bytes = std.mem.empty(u8), .files = std.mem.empty(decode.Held) }, .memory = memory, .files = std.mem.empty(decode.Held), .a = this*.a, .stream = this*.stream };
+        came := m mut&.open(len);
+        if came == null {
+            m mut&.drop();
+            this*.from += len;
+            continue;
+        }
+        files := came?;
+        if files > 0 {
+            // they came with its first bytes, so they are here by now
+            n := std.math.min(usize.from(files), this*.files.elems.len);
+            m.damaged = n < usize.from(files);
+            if n > 0 {
+                held := this*.a.alloc(decode.Held, n);
+                if held == .err {
+                    m mut&.drop();
+                    return .out_of_memory;
+                }
+                m.files = held.ok;
+                std.mem.copy(m.files, this*.files.elems[0..n]);
+                this*.files mut&.remove_range(0, n);
+            }
+        }
+        this*.from += len;
+        if !m mut&.check(len) { m.damaged = true }
+        return m;
+    }
+};
+
+// ------------------------------------------------------------ who may say what
+
+// Whether a program or a call that waits is to get `m`.
+wanted := proc(this: *mut Bus, m: *mut Message) -> Result(Error, bool) {
+    switch m*.kind {
+        .call do {
+            if !m*.damaged { return true }
+            try this.refuse(m, "org.freedesktop.DBus.Error.InconsistentMessage"&, "the call's values aren't what its signature says"&);
+            return false;
+        }
+        .reply, .refusal do {
+            for serial: in this*.late.elems, i: in 0.. {
+                if serial* == m*.reply_to {
+                    _ = this*.late mut&.swap_remove(i);
+                    return false;
+                }
+            }
+            return true;
+        }
+        .signal do {
+            if m*.damaged { return false }
+            if m*.sender.eq(BUS.name) and m*.member.eq("NameOwnerChanged"&) { try owner_changed(this, m) }
+            // (that a name of ours is gone is told to whoever has names)
+            if m*.sender.eq(BUS.name) and m*.member.eq("NameLost"&) { return true }
+            for h: in this*.heard.elems {
+                if rules.fits(h*.rule&, m, owner_of(this, h*.rule.from)) { return true }
+            }
+            return false;
+        }
+    }
+};
+
+owner_of := proc(this: *Bus, name: ?*str) -> *str {
+    wanted := name? orelse return ""&;
+    for o: in this*.owners.elems {
+        if o*.name.eq(wanted) { return o*.now }
+    }
+    return ""&;
+};
+
+owner_changed := proc(this: *mut Bus, m: *Message) -> Result(Error) {
+    (name:, _:, now:) = m.read((*str, *str, *str)).ok orelse return .ok;
+    return set_owner(this, name, now);
+};
+
+set_owner := proc(this: *mut Bus, name: *str, now: *str) -> Result(Error) {
+    for o: in this*.owners.elems {
+        if o*.name.eq(name) {
+            new := try this*.a.dupe_str(now) if now.len > 0 else ""&;
+            if o*.now.len > 0 { this*.a.free(o*.now) }
+            o*.now = new;
+        }
+    }
+    return .ok;
+};
+
+// Starts to listen to the signals that fit `rule`; `next` gives them from
+// now on.
+//
+//   _ = try bus mut&.listen(.{ .from = "org.freedesktop.login1"&, .member = "PrepareForSleep"& });
+//
+// With `from`, only what that program sends gets through, also after it was
+// started again: any program can send a signal that only looks like it.
+Bus.listen := proc(this: *mut Self, rule: Rule) -> Result(Error, Listening) {
+    if !rules.valid(rule&) { return .bad_name }
+    a := this*.a;
+    mine := try keep_rule(a, rule);
+    kept := false;
+    defer {
+        if !kept { free_rule(a, mine&) }
+    }
+    text := try rules.rule_text(a, mine&);
+    defer {
+        if !kept { a.free(text) }
+    }
+    try this*.heard mut&.reserve(a, 1);
+    if mine.from? => name: {
+        if rules.watches_owner(name) { try watch(this, name) }
+    }
+    done := this.call(BUS, "AddMatch"&, (text,), .{ });
+    if done.err => e: {
+        if mine.from? => name: { _ = unwatch(this, name) }
+        return e;
+    }
+    done.ok mut&.drop();
+    this*.numbers += 1;
+    try this*.heard mut&.append(a, .{ .number = this*.numbers, .rule = mine, .text = text });
+    kept = true;
+    return Listening{ this*.numbers };
+};
+
+// No longer listens to what `listen` gave `l` for.
+Bus.stop := proc(this: *mut Self, l: Listening) -> Result(Error) {
+    for h: in this*.heard.elems, i: in 0.. {
+        if h*.number == l.number {
+            gone := this*.heard mut&.remove(i);
+            defer drop_heard(this*.a, gone&);
+            try this.tell(BUS, "RemoveMatch"&, (gone.text,));
+            if gone.rule.from? => name: { try unwatch(this, name) }
+            return .ok;
+        }
+    }
+    return .ok;
+};
+
+// Follows who has the name `name`.
+watch := proc(this: *mut Bus, name: *str) -> Result(Error) {
+    a := this*.a;
+    for o: in this*.owners.elems {
+        if o*.name.eq(name) {
+            o*.uses += 1;
+            return .ok;
+        }
+    }
+    mine := try a.dupe_str(name);
+    kept := false;
+    defer {
+        if !kept { a.free(mine) }
+    }
+    rule := Rule{ .from = BUS.name, .member = "NameOwnerChanged"&, .arg0 = mine };
+    text := try rules.rule_text(a, rule&);
+    defer {
+        if !kept { a.free(text) }
+    }
+    try this*.owners mut&.append(a, .{ .name = mine, .text = text, .now = ""&, .uses = 1 });
+    kept = true;
+    // the changes first, then who has it now: none is missed in between
+    done := try this.call(BUS, "AddMatch"&, (text,), .{ });
+    done mut&.drop();
+    owner := this.call(BUS, "GetNameOwner"&, (mine,), .{ });
+    if owner.ok => m: {
+        defer m mut&.drop();
+        (now:,) = try m&.read((*str,));
+        return set_owner(this, mine, now);
+    }
+    if owner.err == .{ .refused = .nobody } { return .ok }     // (it gets one when somebody takes it)
+    return owner.err;
+};
+
+unwatch := proc(this: *mut Bus, name: *str) -> Result(Error) {
+    for o: in this*.owners.elems, i: in 0.. {
+        if o*.name.eq(name) {
+            o*.uses -= 1;
+            if o*.uses > 0 { return .ok }
+            gone := this*.owners mut&.remove(i);
+            defer drop_owner(this*.a, gone&);
+            return this.tell(BUS, "RemoveMatch"&, (gone.text,));
+        }
+    }
+    return .ok;
+};
+
+// The rule with texts of its own.
+keep_rule := proc(a: Allocator, rule: Rule) -> Result(std.mem.AllocError, Rule) {
+    out := Rule{ };
+    done := false;
+    defer {
+        if !done { free_rule(a, out&) }
+    }
+    for f: in Rule.fields {
+        if f.get(rule)? => text: { f.set(out mut&, try a.dupe_str(text)) }
+    }
+    done = true;
+    return out;
+};
+
+free_rule := proc(a: Allocator, r: *Rule) {
+    for f: in Rule.fields {
+        if f.get(r*)? => text: {
+            if text.len > 0 { a.free(text) }
+        }
+    }
+};
+
+drop_heard := proc(a: Allocator, h: *Heard) {
+    free_rule(a, h*.rule&);
+    a.free(h*.text);
+};
+
+drop_owner := proc(a: Allocator, o: *Owner) {
+    a.free(o*.name);
+    a.free(o*.text);
+    if o*.now.len > 0 { a.free(o*.now) }
+};
+
+// ------------------------------------------------------------ names
+
+// Takes a name others can call this program by, "org.example.Player".
+Bus.own := proc(this: *mut Self, name: *str, options: OwnOptions) -> Result(Error, Ownership) {
+    if !types.name_ok(name) { return .bad_name }
+    flags: u32 = 0;
+    if options.let_go { flags |= 1 }
+    if options.replace { flags |= 2 }
+    if !options.queue { flags |= 4 }
+    answer := try this.call(BUS, "RequestName"&, (name, flags), .{ });
+    defer answer mut&.drop();
+    (which:,) = try answer&.read((u32,));
+    switch which {
+        1, 4 do { return .ours }
+        2 do { return .queued }
+        else { return .taken }
+    }
+};
+
+// Gives a name back.
+Bus.disown := proc(this: *mut Self, name: *str) -> Result(Error) {
+    done := try this.call(BUS, "ReleaseName"&, (name,), .{ });
+    done mut&.drop();
+    return .ok;
+};

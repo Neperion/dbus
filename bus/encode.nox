@@ -1,0 +1,229 @@
+// Writes ordinary Nox values as D-Bus wants them on the wire, each at its
+// alignment from the start of the message, with the small end first. What
+// the bus would end the connection for is an error here.
+std := import("std.nox");
+using std.prelude;
+types := import("types.nox");
+decode := import("decode.nox");
+Error := import("error.nox").Error;
+
+export { Encoder, Values, values_of }
+
+os := std.os;
+using types;
+
+LONGEST_ARRAY: usize = 0x400_0000;
+
+// A message being written into `out`, from its start.
+Encoder := struct {
+    a: Allocator,
+    out: *mut List(u8),
+    files: *mut List(os.Handle),
+};
+
+// Zeros up to the next multiple of `n` bytes.
+Encoder.step_to := proc(this: *mut Self, n: usize) -> Result(Error) {
+    past := this*.out*.elems.len % n;
+    if past > 0 { try this*.out.append_n(this*.a, 0, n - past) }
+    return .ok;
+};
+
+Encoder.bytes := proc(this: *mut Self, v: *[]u8) -> Result(Error) {
+    try this*.out.extend(this*.a, v);
+    return .ok;
+};
+
+with T: type {
+    require(T.is.integer());
+
+    // A number at a multiple of its size.
+    Encoder.number := proc(this: *mut Self, v: T) -> Result(Error) {
+        if T.size > 1 { try this.step_to(T.size) }
+        b: [T.size]u8 = undefined;
+        v.write(b mut&[..], .little);
+        return this.bytes(b&[..]);
+    };
+}
+
+// A text or a path: its length, its bytes, a 0.
+Encoder.text := proc(this: *mut Self, v: *str) -> Result(Error) {
+    if v.index_of_scalar(0) != null { return .zero_in_text }
+    if v.len > LONGEST_ARRAY { return .too_long }
+    try this.number(u32.from(v.len));
+    try this.bytes(v);
+    return this.number(u8.from(0));
+};
+
+// A signature: its length in a byte, its letters, a 0.
+Encoder.signature := proc(this: *mut Self, v: *str) -> Result(Error) {
+    try this.number(u8.truncate(v.len));
+    try this.bytes(v);
+    return this.number(u8.from(0));
+};
+
+// Starts an array: where its length goes and its items start.
+Encoder.begin := proc(this: *mut Self, item_align: usize) -> Result(Error, (usize, usize)) {
+    try this.number(u32.from(0));
+    length_at := this*.out*.elems.len - 4;
+    try this.step_to(item_align);
+    return (length_at, this*.out*.elems.len);
+};
+
+// Ends it: its length is known now.
+Encoder.end := proc(this: *mut Self, began: (usize, usize)) -> Result(Error) {
+    len := this*.out*.elems.len - began.1;
+    if len > LONGEST_ARRAY { return .too_long }
+    u32.truncate(len).write(this*.out*.elems[began.0..began.0 + 4], .little);
+    return .ok;
+};
+
+with T: type {
+    // One value.
+    Encoder.value := proc(this: *mut Self, v: T) -> Result(Error) {
+        switch shape_of(T) {
+            NUMBER do {
+                if T == f64 { return this.number(u64.bitcast(v)) } else { return this.number(v) }
+            }
+            BOOLEAN do { return this.number(u32.from(1 if v else 0)) }
+            TEXT do { return this.text(v) }
+            PATH do {
+                if !path_ok(v.text) { return .bad_path }
+                return this.text(v.text);
+            }
+            SIGNATURE do { return this.signature(v.text) }
+            FILE do {
+                try this*.files.append(this*.a, v.handle);
+                return this.number(u32.from(this*.files*.elems.len - 1));
+            }
+            SLICE do { return this.items(v) }
+            ARRAY do { return this.items(v&[..]) }
+            EACH do {
+                began := try this.begin(align_of(T.each_of));
+                from := v.items;
+                while from mut&.next()? => item: { try this.value(item) }
+                return this.end(began);
+            }
+            ENTRY, RECORD do {
+                try this.step_to(8);
+                for f: in T.fields { try this.value(f.get(v)) }
+            }
+            VARIANT do {
+                try this.signature(signature_of(T.variant_of));
+                return this.value(v.value);
+            }
+            CHOICE do {
+                for w: in T.variants {
+                    if w.active(v) {
+                        try this.signature(signature_of(w.value_type));
+                        return this.value(w.get(v));
+                    }
+                }
+            }
+            FIELDS do {
+                began := try this.begin(8);
+                for f: in T.fields_of.fields {
+                    if f.value_type.is.optional() {
+                        if f.get(v.value)? => there: { try this.named(f.name&, there) }
+                    } else {
+                        try this.named(f.name&, f.get(v.value));
+                    }
+                }
+                return this.end(began);
+            }
+            ANY do {
+                try this.signature(v.signature);
+                at := v.at;
+                _ = try this.again(v.signature, v.from, at mut&);
+            }
+            else { unfit(T) }
+        }
+        return .ok;
+    };
+
+    // An entry of a dictionary of variants.
+    Encoder.named := proc(this: *mut Self, name: *str, v: T) -> Result(Error) {
+        try this.step_to(8);
+        try this.text(name);
+        try this.signature(signature_of(T));
+        return this.value(v);
+    };
+
+    Encoder.items := proc(this: *mut Self, v: *[]T) -> Result(Error) {
+        began := try this.begin(align_of(T));
+        if T == u8 {
+            try this.bytes(v);
+        } else {
+            for item: in v { try this.value(item*) }
+        }
+        return this.end(began);
+    };
+
+}
+
+// A message's values, whatever their types: a tuple's items, or a struct's
+// fields. How they are written is all of a call that differs from type to
+// type, so the rest of sending one is in a program once, not once for each
+// kind of call it makes.
+Values := struct {
+    signature: *str,
+    at: [*]u8,
+    write_at: *proc(w: *mut Encoder, at: [*]u8) -> Result(Error),
+};
+
+Values.write := proc(self: Self, w: *mut Encoder) -> Result(Error) { return self.write_at*(w, self.at) };
+
+// `v`, which stays where it is until the message is sent.
+values_of := proc(T: type, v: *T) -> Values {
+    out := Values{ .signature = body_signature(T), .at = ""&.ptr, .write_at = write_fields(T) };
+    if T.size > 0 { out.at = ([*]u8).from(v) }
+    return out;
+};
+
+write_fields := proc(T: type) -> *proc(w: *mut Encoder, at: [*]u8) -> Result(Error) {
+    each := proc(w: *mut Encoder, at: [*]u8) -> Result(Error) {
+        if T.size > 0 {
+            v := (*T).from(at);
+            for f: in T.fields { try w.value(f.get(v*)) }
+        }
+        return .ok;
+    };
+    return each&;
+};
+
+// Writes a value that came once more, at the alignment it has here: the
+// type at the start of `signature`; how many letters that has.
+Encoder.again := proc(this: *mut Self, signature: *[]u8, from: decode.From, at: *mut usize) -> Result(Error, usize) {
+    switch signature[0]* {
+        'y' do { try this.number(decode.take(u8, from, at)) }
+        'n', 'q' do { try this.number(decode.take(u16, from, at)) }
+        'b', 'i', 'u' do { try this.number(decode.take(u32, from, at)) }
+        'x', 't', 'd' do { try this.number(decode.take(u64, from, at)) }
+        's', 'o' do { try this.text(decode.take(*str, from, at)) }
+        'g' do { try this.signature(decode.take(Signature, from, at).text) }
+        'h' do { try this.value(decode.take(Fd, from, at)) }
+        'v' do {
+            inner := decode.take(Signature, from, at).text;
+            try this.signature(inner);
+            _ = try this.again(inner, from, at);
+        }
+        'a' do {
+            // (an empty one has no item to say how long the type is)
+            here := at*;
+            _ = decode.skip(signature, from, at);
+            len := usize.from(u32.read(from.bytes[(here + 3) / 4 * 4..(here + 3) / 4 * 4 + 4], .little));
+            start := at* - len;
+            began := try this.begin(decode.alignment(signature[1]*));
+            while start < at* { _ = try this.again(signature[1..], from, start mut&) }
+            try this.end(began);
+            return 1 + decode.letters(signature[1..]);
+        }
+        else { // '(' and '{'
+            at* = (at* + 7) / 8 * 8;
+            try this.step_to(8);
+            n: usize = 1;
+            while signature[n]* != ')' and signature[n]* != '}' { n += try this.again(signature[n..], from, at) }
+            return n + 1;
+        }
+    }
+    return 1;
+};

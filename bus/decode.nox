@@ -1,0 +1,291 @@
+// Reads values out of a message that check.nox has looked at: nothing here
+// can fail or allocates, and texts, arrays and variants point into it.
+std := import("std.nox");
+builtin := import("builtin");
+using std.prelude;
+types := import("types.nox");
+Error := import("error.nox").Error;
+
+export { From, Held, Array, Dict, Any, take, in_a_row, skip, letters, alignment }
+
+os := std.os;
+using types;
+
+// What a value is read out of: the message's values, from the first
+// multiple of 8 bytes on, and the open files that came along.
+From := struct {
+    bytes: *[]u8,
+    files: *[]Held,
+};
+
+// An open file that came along: whether somebody took it out of the message.
+Held := struct { handle: os.Handle, taken: bool = false };
+
+// An array that came. Its items are read one by one:
+//
+//   while names mut&.next()? => name: { ... }
+//
+// (Numbers can also be read all at once: ask for a `*[]u32`.)
+Array := proc(T: type) -> type {
+    return struct { from: From, at: usize, end: usize };
+};
+
+// A dictionary that came, an array of entries: `next` gives them one by
+// one, `get` finds one.
+Dict := proc(K: type, V: type) -> type { return Array(Entry(K, V)) };
+
+// A value whose type came with it (a variant): `signature` says it.
+//
+//   name := try value.as(*str);
+Any := struct {
+    signature: *str,
+    from: From,
+    at: usize,
+};
+
+// (what tells `shape_of` that a type is this one)
+Any.any_of := ();
+
+// The value, if it is a `T`; the error is `.wrong_type`.
+Any.as := proc(self: Self, T: type) -> Result(Error, T) {
+    if !self.signature.eq(signature_of(T)) { return .wrong_type }
+    at := self.at;
+    return take(T, self.from, at mut&);
+};
+
+// The value, if it is a `T`.
+Any.maybe := proc(self: Self, T: type) -> ?T {
+    if !self.signature.eq(signature_of(T)) { return null }
+    at := self.at;
+    return take(T, self.from, at mut&);
+};
+
+with T: type {
+    Array(T).array_of := T;
+
+    // The next item; null after the last.
+    Array(T).next := proc(this: *mut Self) -> ?T {
+        if this*.at >= this*.end { return null }
+        return take(T, this*.from, this*.at mut&);
+    };
+
+    // Whether no items are left.
+    Array(T).empty := proc(this: *Self) -> bool { return this*.at >= this*.end };
+}
+
+with K: type, V: type {
+    // The value of the first entry with this key; null when there is none.
+    Array(Entry(K, V)).get := proc(this: *Self, key: K) -> ?V {
+        rest := this*;
+        while rest mut&.next()? => e: {
+            if same(K, e.key, key) { return e.value }
+        }
+        return null;
+    };
+}
+
+same := proc(K: type, a: K, b: K) -> bool {
+    if K == *str { return a.eq(b) } else { return a == b }
+};
+
+step_to := proc(at: *mut usize, n: compl usize) { at* = (at* + n - 1) / n * n };
+
+number := proc(T: type, from: From, at: *mut usize) -> T {
+    if T.size > 1 { step_to(at, T.size) }
+    bytes := from.bytes[at*..at* + T.size];
+    at* += T.size;
+    if T == f64 { return f64.bitcast(u64.read(bytes, .little)) } else { return T.read(bytes, .little) }
+};
+
+text := proc(from: From, at: *mut usize) -> *str {
+    len := usize.from(number(u32, from, at));
+    return ended(from, at, len);
+};
+
+short_text := proc(from: From, at: *mut usize) -> *str {
+    len := usize.from(from.bytes[at*]*);
+    at* += 1;
+    return ended(from, at, len);
+};
+
+ended := proc(from: From, at: *mut usize, len: usize) -> *str {
+    v := (*str).from_unchecked(from.bytes[at*..at* + len]);
+    at* += len + 1;
+    return v;
+};
+
+// The value at `at`, which is moved to behind it.
+take := proc(T: type, from: From, at: *mut usize) -> T {
+    switch shape_of(T) {
+        NUMBER do { return number(T, from, at) }
+        BOOLEAN do { return number(u32, from, at) != 0 }
+        TEXT do { return text(from, at) }
+        PATH do { return .{ .text = text(from, at) } }
+        SIGNATURE do { return .{ .text = short_text(from, at) } }
+        FILE do { return .{ .handle = from.files[usize.from(number(u32, from, at))]*.handle } }
+        SLICE do {
+            Item := T.child.child;
+            require(shape_of(Item) == NUMBER and !T.mutable, f"only numbers can be read as a slice: read a dbus.Array({Item.name})");
+            require(builtin.target.endian == .little, "numbers can be read as a slice where the small end comes first");
+            len := usize.from(number(u32, from, at));
+            step_to(at, align_of(Item));
+            bytes := from.bytes[at*..at* + len];
+            at* += len;
+            return ([*]Item).from(bytes.ptr)[0..len / Item.size];
+        }
+        ITEMS do {
+            len := usize.from(number(u32, from, at));
+            step_to(at, align_of(T.array_of));
+            start := at*;
+            at* += len;
+            return .{ .from = from, .at = start, .end = start + len };
+        }
+        RECORD, ENTRY do {
+            step_to(at, 8);
+            return in_a_row(T, from, at);
+        }
+        ANY do {
+            signature := short_text(from, at);
+            out := Any{ .signature = signature, .from = from, .at = at* };
+            at* = after(signature, from, at*);
+            return out;
+        }
+        CHOICE do {
+            require(T.has.field("other", Any), f"{T.name} needs a variant `other: dbus.Any` for the values that are of none of its types");
+            v := take(Any, from, at);
+            out: T = .{ .other = v };
+            for w: in T.variants {
+                if w.value_type != Any and v.signature.eq(signature_of(w.value_type)) {
+                    inner := v.at;
+                    w.set(out mut&, take(w.value_type, from, inner mut&));
+                }
+            }
+            return out;
+        }
+        FIELDS do {
+            F := T.fields_of;
+            out: F = undefined;
+            for f: in F.fields {
+                if f.has_default {
+                    f.set(out mut&, f.default);
+                } else {
+                    require(f.value_type.is.optional(), f"the field `{f.name}` needs a default, for when it doesn't come");
+                    f.set(out mut&, null);
+                }
+            }
+            entries := take(Dict(*str, Any), from, at);
+            while entries mut&.next()? => e: {
+                for f: in F.fields {
+                    if e.key.eq(f.name&) {
+                        if f.value_type.is.optional() {
+                            if about(f.value_type.child, e.value)? => v: { f.set(out mut&, v) }
+                        } else {
+                            if about(f.value_type, e.value)? => v: { f.set(out mut&, v) }
+                        }
+                    }
+                }
+            }
+            return .{ .value = out };
+        }
+        VARIANT do { require(false, "what a variant holds is only known when it came: read a dbus.Any, or a union with `other: dbus.Any`") }
+        EACH do { require(false, "a dbus.Each is only sent: read a dbus.Array") }
+        else { unfit(T) }
+    }
+};
+
+// The value as a `T`. A whole number may have come as one of another type,
+// when it fits: programs don't agree about them (the length of a song is an
+// `x` in the standard, and a `t` from some players).
+about := proc(T: type, v: Any) -> ?T {
+    if types.whole_number(T) {
+        n: i128 = 0;
+        switch v.signature[0]* {
+            'y' do { n = i128.from(v.maybe(u8)? orelse return null) }
+            'n' do { n = i128.from(v.maybe(i16)? orelse return null) }
+            'q' do { n = i128.from(v.maybe(u16)? orelse return null) }
+            'i' do { n = i128.from(v.maybe(i32)? orelse return null) }
+            'u' do { n = i128.from(v.maybe(u32)? orelse return null) }
+            'x' do { n = i128.from(v.maybe(i64)? orelse return null) }
+            't' do { n = i128.from(v.maybe(u64)? orelse return null) }
+            else { return null }
+        }
+        return T.truncate(n) if n >= T.min and n <= T.max else null;
+    } else {
+        return v.maybe(T);
+    }
+};
+
+// The items of a tuple or the fields of a struct, one after the other.
+in_a_row := proc(T: type, from: From, at: *mut usize) -> T {
+    out: T = undefined;
+    whole := ([*mut]u8).from(out mut&);
+    for f: in T.fields {
+        // (`f.set` is for structs only)
+        (*mut f.value_type).from(whole + f.offset)* = take(f.value_type, from, at);
+    }
+    return out;
+};
+
+// Where a value of the type `signature` at `at` ends.
+after := proc(signature: *[]u8, from: From, at: usize) -> usize {
+    end := at;
+    _ = skip(signature, from, end mut&);
+    return end;
+};
+
+// At which multiple of bytes a value of this type starts.
+alignment := proc(letter: u8) -> usize {
+    switch letter {
+        'y', 'g', 'v' do { return 1 }
+        'n', 'q' do { return 2 }
+        'x', 't', 'd', '(', '{' do { return 8 }
+        else { return 4 }
+    }
+};
+
+// Steps over a value of the type at the start of `signature`; how many
+// letters that type has.
+skip := proc(signature: *[]u8, from: From, at: *mut usize) -> usize {
+    switch signature[0]* {
+        'y' do { at* += 1 }
+        'n', 'q' do { _ = number(u16, from, at) }
+        'b', 'i', 'u', 'h' do { _ = number(u32, from, at) }
+        'x', 't', 'd' do { _ = number(u64, from, at) }
+        's', 'o' do { _ = text(from, at) }
+        'g' do { _ = short_text(from, at) }
+        'v' do {
+            inner := short_text(from, at);
+            _ = skip(inner, from, at);
+        }
+        'a' do {
+            len := usize.from(number(u32, from, at));
+            n := alignment(signature[1]*);
+            at* = (at* + n - 1) / n * n + len;
+            return 1 + letters(signature[1..]);
+        }
+        else { // '(' and '{'
+            step_to(at, 8);
+            n: usize = 1;
+            while signature[n]* != ')' and signature[n]* != '}' { n += skip(signature[n..], from, at) }
+            return n + 1;
+        }
+    }
+    return 1;
+};
+
+// How many letters the type at the start of `signature` has.
+letters := proc(signature: *[]u8) -> usize {
+    n: usize = 0;
+    while signature[n]* == 'a' { n += 1 }
+    if signature[n]* != '(' and signature[n]* != '{' { return n + 1 }
+    open: usize = 0;
+    while true {
+        c := signature[n]*;
+        n += 1;
+        if c == '(' or c == '{' { open += 1 }
+        if c == ')' or c == '}' {
+            open -= 1;
+            if open == 0 { return n }
+        }
+    }
+};
