@@ -105,7 +105,8 @@ with that name sends.
   program listens and never calls `next`, which the README says.
 - An answer that comes after its call has given up is dropped, and never
   taken for another call's.
-- **Shown by**: `test_signals` (a hundred during one call), `test_waiting`,
+- **Shown by**: `test_signals` (a hundred during one call),
+  `test_files_in_signals` (a hundred with a file each), `test_waiting`,
   `test_answers`.
 
 ## No threads, no main loop, no callbacks
